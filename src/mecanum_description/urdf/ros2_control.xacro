@@ -1,0 +1,57 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+    <!-- Đặt tên hệ thống là GazeboSimSystem cho đồng bộ với plugin -->
+    <ros2_control name="GazeboSimSystem" type="system">
+        <hardware>
+            <!-- Plugin phần cứng chuẩn của Gazebo Harmonic -->
+            <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+        </hardware>
+
+        <!-- Giới hạn [-30, 30] rad/s đảm bảo không bão hòa vận tốc góc bánh xe
+             khi xe kết hợp vừa đi chéo vừa xoay (vx=0.5, vy=0.5, wz=1.0 -> ~26.3 rad/s) -->
+        <joint name="front_left_wheel_joint">
+            <command_interface name="velocity">
+                <param name="min">-30.0</param>
+                <param name="max">30.0</param>
+            </command_interface>
+            <state_interface name="position"/>
+            <state_interface name="velocity"/>
+        </joint>
+
+        <joint name="front_right_wheel_joint">
+            <command_interface name="velocity">
+                <param name="min">-30.0</param>
+                <param name="max">30.0</param>
+            </command_interface>
+            <state_interface name="position"/>
+            <state_interface name="velocity"/>
+        </joint>
+
+        <joint name="rear_left_wheel_joint">
+            <command_interface name="velocity">
+                <param name="min">-30.0</param>
+                <param name="max">30.0</param>
+            </command_interface>
+            <state_interface name="position"/>
+            <state_interface name="velocity"/>
+        </joint>
+
+        <joint name="rear_right_wheel_joint">
+            <command_interface name="velocity">
+                <param name="min">-30.0</param>
+                <param name="max">30.0</param>
+            </command_interface>
+            <state_interface name="position"/>
+            <state_interface name="velocity"/>
+        </joint>
+    </ros2_control>
+
+    <gazebo>
+        <!-- Khai báo Plugin ROS 2 Control cho Gazebo Harmonic -->
+        <plugin filename="libgz_ros2_control-system.so" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+            <parameters>$(find mecanum_description)/config/controllers.yaml</parameters>
+        </plugin>
+    </gazebo>
+
+</robot>

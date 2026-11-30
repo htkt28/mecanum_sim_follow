@@ -1,0 +1,12 @@
+build/
+install/
+log/
+.vscode/
+*.pyc
+__pycache__/
+esp32_mecanum_firmware/.pio/
+esp32_mecanum_firmware/idedata.json
+*.onnx
+!src/mecanum_description/models/custom_objects.onnx
+*.pt
+custom_yolo_dataset/
