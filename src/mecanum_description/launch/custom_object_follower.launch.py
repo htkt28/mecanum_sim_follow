@@ -60,6 +60,7 @@ def generate_launch_description():
     map_yaml = LaunchConfiguration('map')
     rviz = LaunchConfiguration('rviz')
     target_dist = LaunchConfiguration('target_dist')
+    max_detect_dist = LaunchConfiguration('max_detect_dist')
     fallback_box_diag_m = LaunchConfiguration('fallback_box_diag_m')
     flip_camera_180 = LaunchConfiguration('flip_camera_180')
     fps = LaunchConfiguration('fps')
@@ -152,8 +153,13 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'target_dist',
-            default_value='0.85',
-            description='Desired standoff distance (meters) from rear-mast camera to box',
+            default_value='0.55',
+            description='Desired standoff distance (m) from rear-mast camera (~28cm from nose)',
+        ),
+        DeclareLaunchArgument(
+            'max_detect_dist',
+            default_value='1.60',
+            description='Maximum detection distance (meters) so far clutter is ignored',
         ),
         DeclareLaunchArgument(
             'cam_x_offset_m',
@@ -172,8 +178,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'fallback_box_diag_m',
-            default_value='0.11',
-            description='Fallback target diagonal (m) when Depth is unavailable',
+            default_value='0.065',
+            description='Fallback target diagonal (m, 0.065m for 4x4x4cm cube) when no Depth',
         ),
         DeclareLaunchArgument(
             'flip_camera_180',
@@ -230,6 +236,7 @@ def generate_launch_description():
                     'target_class': target_class,
                     'target_color': target_color,
                     'auto_lock_moving': auto_lock_moving,
+                    'max_depth_m': ParameterValue(max_detect_dist, value_type=float),
                     'fallback_box_diag_m': fallback_box_diag_m,
                     'flip_camera_180': resolved_flip,
                     'cam_x_offset_m': cam_x,

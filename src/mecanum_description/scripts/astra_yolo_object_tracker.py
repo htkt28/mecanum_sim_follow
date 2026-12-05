@@ -86,7 +86,14 @@ def estimate_object_depth_m(
     x1, y1, x2, y2 = [float(v) for v in box]
     cu = int(0.5 * (x1 + x2))
     cv = int(0.5 * (y1 + y2))
-    diag_px = max(20.0, math.hypot(x2 - x1, y2 - y1))
+    bw_px = max(4.0, x2 - x1)
+    bh_px = max(4.0, y2 - y1)
+    clipped = (x1 <= 6.0) or (x2 >= 633.0) or (y1 <= 6.0) or (y2 >= 473.0)
+    diag_px = (
+        max(16.0, 1.4142 * max(bw_px, bh_px))
+        if clipped
+        else max(16.0, math.hypot(bw_px, bh_px))
+    )
 
     z_m: float | None = None
     if depth_img is not None and depth_img.ndim == 2:
@@ -121,7 +128,7 @@ def estimate_object_depth_m(
         if (calibrated_diag_m is not None and 0.03 <= calibrated_diag_m <= 0.80)
         else float(fallback_diag_m)
     )
-    z_mono = float(np.clip(ref_diag * fx / diag_px, 0.25, 3.5))
+    z_mono = float(np.clip(ref_diag * fx / diag_px, 0.18, 3.5))
     return z_mono, False, None
 
 
@@ -296,16 +303,18 @@ class AstraYoloObjectTracker(Node):
         self.declare_parameter('show_gui', True)
         self.declare_parameter('model_path', '')
         self.declare_parameter('classes_path', '')
-        self.declare_parameter('conf_thresh', 0.55)
+        self.declare_parameter('conf_thresh', 0.40)
+        self.declare_parameter('low_conf_thresh', 0.18)
+        self.declare_parameter('enable_hsv_fallback', True)
         self.declare_parameter('nms_thresh', 0.45)
         self.declare_parameter('target_class', 'ANY')
         self.declare_parameter('target_color', 'ANY')
         self.declare_parameter('auto_lock_moving', True)
         self.declare_parameter('auto_lock_box', True)
         self.declare_parameter('motion_speed_thresh', 0.065)
-        self.declare_parameter('min_depth_m', 0.40)
-        self.declare_parameter('max_depth_m', 4.00)
-        self.declare_parameter('fallback_box_diag_m', 0.11)
+        self.declare_parameter('min_depth_m', 0.18)
+        self.declare_parameter('max_depth_m', 1.65)
+        self.declare_parameter('fallback_box_diag_m', 0.065)
         self.declare_parameter('optical_frame', 'camera_color_optical_frame')
         self.declare_parameter('flip_camera_180', False)
         self.declare_parameter('reacquire_timeout_sec', 25.0)
@@ -664,6 +673,11 @@ class AstraYoloObjectTracker(Node):
         pred = out.T
 
         conf_th = float(self.get_parameter('conf_thresh').value)
+        low_th = (
+            min(conf_th, float(self.get_parameter('low_conf_thresh').value))
+            if self.is_custom_model
+            else conf_th
+        )
         nms_th = float(self.get_parameter('nms_thresh').value)
 
         cls_scores = pred[:, 4:]
@@ -672,9 +686,9 @@ class AstraYoloObjectTracker(Node):
 
         # Ở chế độ model demo COCO, bỏ qua lớp 'person' (id=0) để tập trung bắt đồ vật/hộp
         if not self.is_custom_model:
-            mask = (confs >= conf_th) & (cls_ids != 0)
+            mask = (confs >= low_th) & (cls_ids != 0)
         else:
-            mask = confs >= conf_th
+            mask = confs >= low_th
 
         if not np.any(mask):
             return []
@@ -697,17 +711,84 @@ class AstraYoloObjectTracker(Node):
             [float(x1[i]), float(y1[i]), float(x2[i] - x1[i]), float(y2[i] - y1[i])]
             for i in range(len(cand_conf))
         ]
-        idxs = cv2.dnn.NMSBoxes(nms_in, cand_conf.tolist(), conf_th, nms_th)
+        idxs = cv2.dnn.NMSBoxes(nms_in, cand_conf.tolist(), low_th, nms_th)
         if len(idxs) == 0:
             return []
 
+        expected_col = {0: 'DO', 1: 'VANG', 2: 'XANH_LA', 3: 'XANH_DUONG'}
         results = []
         for i in np.array(idxs).flatten():
-            if (x2[i] - x1[i]) < 16.0 or (y2[i] - y1[i]) < 16.0:
+            wi = float(x2[i] - x1[i])
+            hi = float(y2[i] - y1[i])
+            clipped = (x1[i] <= 8.0) or (x2[i] >= 631.0) or (y1[i] <= 8.0) or (y2[i] >= 471.0)
+            min_sz_ok = (wi >= 8.0 and hi >= 8.0 and max(wi, hi) >= 12.0) if clipped else (
+                wi >= 10.0 and hi >= 10.0
+            )
+            if not min_sz_ok:
                 continue
             box = np.array([x1[i], y1[i], x2[i], y2[i]], dtype=np.float32)
-            results.append((box, int(cand_cls[i]), float(cand_conf[i])))
+            cf = float(cand_conf[i])
+            ci = int(cand_cls[i])
+            if cf < conf_th:
+                det_col, _ = classify_object_color_and_feat(bgr_640x480, box)
+                if det_col == 'KHAC' or (ci in expected_col and det_col != expected_col[ci]):
+                    continue
+            results.append((box, ci, cf))
         return results
+
+    def _detect_hsv_box_fallback(
+        self, bgr: np.ndarray, existing: list[tuple[np.ndarray, int, float]]
+    ) -> list[tuple[np.ndarray, int, float]]:
+        """Detect compact saturated colored cubes in dim indoor lighting when ONNX dips low."""
+        if not self.is_custom_model or not bool(self.get_parameter('enable_hsv_fallback').value):
+            return []
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        kern = np.ones((3, 3), dtype=np.uint8)
+        specs = [
+            (0, [((0, 95, 55), (10, 255, 255)), ((166, 95, 55), (179, 255, 255))]),
+            (1, [((16, 95, 70), (35, 255, 255))]),
+            (2, [((38, 80, 50), (86, 255, 255))]),
+            (3, [((94, 95, 50), (134, 255, 255))]),
+        ]
+        added: list[tuple[np.ndarray, int, float]] = []
+        for cls_id, ranges in specs:
+            if cls_id >= len(self.class_names):
+                continue
+            mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+            for lo, hi in ranges:
+                mask |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kern)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kern)
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in cnts:
+                area = float(cv2.contourArea(cnt))
+                if not (150.0 <= area <= 28000.0):
+                    continue
+                bx, by, bw, bh = cv2.boundingRect(cnt)
+                clipped = (bx <= 4) or (bx + bw >= 635) or (by <= 4) or (by + bh >= 475)
+                if not clipped and (bw < 13 or bh < 13):
+                    continue
+                if clipped and max(bw, bh) < 14:
+                    continue
+                if bw > 230 or bh > 230:
+                    continue
+                aspect = float(bw) / max(1.0, float(bh))
+                min_asp, max_asp = (0.32, 3.0) if clipped else (0.48, 2.10)
+                if not (min_asp <= aspect <= max_asp):
+                    continue
+                solidity = area / max(1.0, float(bw * bh))
+                if solidity < 0.54:
+                    continue
+                cand_box = np.array(
+                    [float(bx), float(by), float(bx + bw), float(by + bh)], dtype=np.float32
+                )
+                if any(box_iou(cand_box, ex[0]) > 0.22 for ex in existing + added):
+                    continue
+                col_chk, _ = classify_object_color_and_feat(bgr, cand_box)
+                if col_chk == 'KHAC':
+                    continue
+                added.append((cand_box, cls_id, min(0.62, 0.35 + 0.30 * solidity)))
+        return added
 
     def _measure_object_3d(
         self, box: np.ndarray, cls_id: int | None = None
@@ -967,10 +1048,12 @@ class AstraYoloObjectTracker(Node):
             self.depth_img is not None and (now - self.last_depth_ts) <= 1.5
         )
         yolo_dets = self._detect_yolo_objects(bgr)
+        yolo_dets.extend(self._detect_hsv_box_fallback(bgr, yolo_dets))
+        max_det_z = float(self.get_parameter('max_depth_m').value)
         detections = []
         for box, cls_id, conf in yolo_dets:
             pos_3d, c_px, w_m, h_m = self._measure_object_3d(box, cls_id=cls_id)
-            if pos_3d is None:
+            if pos_3d is None or float(pos_3d[2]) > max_det_z:
                 continue
             cls_name = (
                 self.class_names[cls_id]

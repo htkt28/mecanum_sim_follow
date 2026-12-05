@@ -1167,7 +1167,7 @@ class AstraMecanumFollower(Node):
         gy = -dx_w * sy + dy_w * cy
 
         cam_dx = float(self.get_parameter('cam_x_offset_m').value)
-        d_des = max(0.45, float(self.get_parameter('target_dist_m').value) + cam_dx)
+        d_des = max(0.32, float(self.get_parameter('target_dist_m').value) + cam_dx)
         d_dead = float(self.get_parameter('dist_deadband_m').value)
         lat_dead = float(self.get_parameter('lat_deadband_m').value)
         yaw_dead = float(self.get_parameter('yaw_deadband_rad').value)
