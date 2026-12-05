@@ -181,13 +181,29 @@ def classify_object_color_and_feat(
     h_ch = hsv_core[:, :, 0]
     s_ch = hsv_core[:, :, 1]
     v_ch = hsv_core[:, :, 2]
+    b_c = core[:, :, 0].astype(np.int16)
+    g_c = core[:, :, 1].astype(np.int16)
+    r_c = core[:, :, 2].astype(np.int16)
 
-    colored = (s_ch >= 75) & (v_ch >= 55)
     counts = {
-        'DO': int(np.sum(colored & ((h_ch <= 10) | (h_ch >= 166)))),
-        'VANG': int(np.sum(colored & (h_ch >= 16) & (h_ch <= 36))),
-        'XANH_LA': int(np.sum(colored & (h_ch >= 37) & (h_ch <= 86))),
-        'XANH_DUONG': int(np.sum(colored & (h_ch >= 92) & (h_ch <= 136))),
+        'DO': int(
+            np.sum((s_ch >= 90) & (v_ch >= 45) & ((h_ch <= 10) | (h_ch >= 166)))
+        ),
+        'VANG': int(
+            np.sum((s_ch >= 95) & (v_ch >= 65) & (h_ch >= 16) & (h_ch <= 36))
+        ),
+        'XANH_LA': int(
+            np.sum(
+                (s_ch >= 90) & (v_ch >= 20) & (h_ch >= 37) & (h_ch <= 86)
+                & ((g_c - np.maximum(r_c, b_c)) >= 8)
+            )
+        ),
+        'XANH_DUONG': int(
+            np.sum(
+                (s_ch >= 85) & (v_ch >= 14) & (h_ch >= 88) & (h_ch <= 136)
+                & ((b_c - r_c) >= 6)
+            )
+        ),
         'TRANG': int(np.sum((s_ch < 48) & (v_ch >= 185))),
     }
     best_col, best_cnt = max(counts.items(), key=lambda kv: kv[1])
@@ -743,20 +759,40 @@ class AstraYoloObjectTracker(Node):
         if not self.is_custom_model or not bool(self.get_parameter('enable_hsv_fallback').value):
             return []
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        b_ch = bgr[:, :, 0].astype(np.int16)
+        g_ch = bgr[:, :, 1].astype(np.int16)
+        r_ch = bgr[:, :, 2].astype(np.int16)
         kern = np.ones((3, 3), dtype=np.uint8)
         specs = [
-            (0, [((0, 125, 65), (10, 255, 255)), ((166, 125, 65), (179, 255, 255))]),
-            (1, [((17, 138, 95), (34, 255, 255))]),
-            (2, [((38, 110, 55), (85, 255, 255))]),
-            (3, [((95, 120, 60), (133, 255, 255))]),
+            (
+                0,
+                [((0, 125, 50), (10, 255, 255)), ((166, 125, 50), (179, 255, 255))],
+                (r_ch - np.maximum(g_ch, b_ch)) >= 25,
+            ),
+            (
+                1,
+                [((17, 135, 90), (34, 255, 255))],
+                (np.minimum(r_ch, g_ch) - b_ch) >= 35,
+            ),
+            (
+                2,
+                [((40, 105, 22), (85, 255, 255))],
+                (g_ch - np.maximum(r_ch, b_ch)) >= 10,
+            ),
+            (
+                3,
+                [((88, 95, 15), (135, 255, 255))],
+                (b_ch - r_ch) >= 7,
+            ),
         ]
         added: list[tuple[np.ndarray, int, float]] = []
-        for cls_id, ranges in specs:
+        for cls_id, ranges, dom_mask in specs:
             if cls_id >= len(self.class_names):
                 continue
             mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
             for lo, hi in ranges:
                 mask |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+            mask &= dom_mask.astype(np.uint8) * 255
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kern)
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kern)
             cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -1131,7 +1167,8 @@ class AstraYoloObjectTracker(Node):
         clr.action = Marker.DELETEALL
         markers.markers.append(clr)
 
-        for tr in visible:
+        visible_sorted = sorted(visible, key=lambda t: float(t.box[0]))
+        for vis_idx, tr in enumerate(visible_sorted):
             is_locked = locked_tr is not None and tr.id == locked_tr.id
             x1, y1, x2, y2 = [int(round(v)) for v in tr.box]
             col, txt_col, rgb_3d = BOX_COLOR_THEME.get(
@@ -1152,15 +1189,19 @@ class AstraYoloObjectTracker(Node):
                 cx_i, cy_i = tr.center_px
                 cv2.circle(vis, (cx_i, cy_i), 8, (255, 255, 255), 2)
 
-            prefix = 'LOCKED' if is_locked else f'#{tr.id}'
-            conf_pct = int(round(tr.conf * 100.0))
-            lbl = f'{prefix} {tr.cls_name} ({conf_pct}%) | {tr.pos[2]:.2f}m'
-            (tw, th), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 2)
-            ly = max(th + 8, y1)
-            cv2.rectangle(vis, (x1, ly - th - 8), (x1 + tw + 8, ly), col, -1)
+            if is_locked:
+                conf_pct = int(round(tr.conf * 100.0))
+                lbl = f'LOCKED {tr.cls_name} ({conf_pct}%) | {tr.pos[2]:.2f}m'
+            else:
+                lbl = f'#{tr.id} {tr.color_name} {tr.pos[2]:.2f}m'
+            (tw, th), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 2)
+            stagger = (vis_idx % 2) * (th + 10) if not is_locked else (2 * (th + 10))
+            ly = max(th + 8, y1 - stagger)
+            lx = int(np.clip(x1, 2, max(2, 636 - tw - 8)))
+            cv2.rectangle(vis, (lx, ly - th - 6), (lx + tw + 8, ly), col, -1)
             cv2.putText(
-                vis, lbl, (x1 + 4, ly - 5),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.46, txt_col, 2,
+                vis, lbl, (lx + 4, ly - 4),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.44, txt_col, 2,
             )
 
             mk = Marker()
