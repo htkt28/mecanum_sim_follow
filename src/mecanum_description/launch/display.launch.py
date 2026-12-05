@@ -1,14 +1,18 @@
 """Launch RViz2 and robot_state_publisher to inspect the 2-Tier Mecanum + Astra Camera URDF."""
 
 import os
+import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _fastdds_unicast import setup_virtualbox_gui_env  # noqa: E402, I100
 
 
 def generate_launch_description():
@@ -61,6 +65,7 @@ def generate_launch_description():
     return LaunchDescription([
         declare_gui_cmd,
         declare_rviz_config_cmd,
+        OpaqueFunction(function=lambda _ctx, *_a, **_k: setup_virtualbox_gui_env()),
         node_robot_state_publisher,
         node_joint_state_publisher_gui,
         node_rviz,

@@ -344,7 +344,8 @@ class AstraYoloObjectTracker(Node):
         model_file, self.class_names, self.is_custom_model = self._resolve_custom_or_fallback()
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
-        opts.intra_op_num_threads = 4
+        opts.intra_op_num_threads = min(4, max(1, (os.cpu_count() or 2) - 1))
+        opts.inter_op_num_threads = 1
         self.sess = ort.InferenceSession(
             model_file, sess_options=opts, providers=['CPUExecutionProvider']
         )

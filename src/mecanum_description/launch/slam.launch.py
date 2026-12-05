@@ -1,14 +1,18 @@
 """Launch Online Async SLAM Toolbox and RViz2 for mapping with the Mecanum robot."""
 
 import os
+import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _fastdds_unicast import setup_virtualbox_gui_env  # noqa: E402, I100
 
 
 def generate_launch_description():
@@ -64,6 +68,7 @@ def generate_launch_description():
         declare_use_sim_time_cmd,
         declare_slam_params_cmd,
         declare_rviz_cmd,
+        OpaqueFunction(function=lambda _ctx, *_a, **_k: setup_virtualbox_gui_env()),
         slam_toolbox_launch,
         node_rviz,
     ])

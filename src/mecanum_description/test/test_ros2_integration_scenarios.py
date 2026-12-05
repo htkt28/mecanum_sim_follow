@@ -866,3 +866,49 @@ def test_urdf_xacro_geometry_matches_control_and_lidar_clearance():
     # LiDAR X offset must match follower default laser_x_offset_m (-0.01m)
     lidar_x = ch_xyz[0] + lidar_xyz[0]
     assert lidar_x == pytest.approx(-0.01, abs=1e-5)
+
+
+def test_virtualbox_nat_skip_and_fastdds_interface_whitelist(monkeypatch):
+    """Verify VirtualBox NAT (10.0.2.x) is skipped and FastDDS whitelists Bridged LAN IP."""
+    find_pi5 = _load_module(os.path.join(SCRIPTS_DIR, 'find_pi5.py'), 'it_find_pi5')
+    fdds = _load_module(os.path.join(LAUNCH_DIR, '_fastdds_unicast.py'), 'it_fdds')
+
+    # Simulate VirtualBox VM with Adapter 1 = NAT (10.0.2.15) & Adapter 2 = Bridged (192.168.1.77)
+    fake_ip_out = (
+        '1: lo    inet 127.0.0.1/8 scope host lo\n'
+        '2: enp0s3    inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic enp0s3\n'
+        '3: enp0s8    inet 192.168.1.77/24 brd 192.168.1.255 scope global dynamic enp0s8\n'
+    )
+    monkeypatch.setattr(find_pi5.subprocess, 'check_output', lambda *_a, **_k: fake_ip_out)
+    subs = find_pi5.get_active_subnets()
+    assert subs == [('192.168.1', 77)]
+
+    # Verify _find_matching_local_ip picks 192.168.1.77 and ignores VirtualBox NAT 10.0.2.15
+    matched = fdds._find_matching_local_ip('192.168.1.42', ['10.0.2.15', '192.168.1.77'])
+    assert matched == '192.168.1.77'
+
+    # Verify VirtualBox NAT-only warning triggers when 10.0.2.15 is the sole adapter
+    monkeypatch.setenv('ROS_AUTOMATIC_DISCOVERY_RANGE', 'SUBNET')
+    monkeypatch.setenv('ROS_STATIC_PEERS', '')
+    monkeypatch.setenv('PI5_IP', '')
+    monkeypatch.setattr(fdds, 'is_virtualbox', lambda: True)
+    monkeypatch.setattr(fdds, '_get_local_ipv4s', lambda: ['10.0.2.15'])
+    monkeypatch.setattr(fdds, '_detect_ssh_remote_ipv4', lambda _s: '')
+    monkeypatch.setattr(
+        fdds.subprocess,
+        'run',
+        lambda *_a, **_k: type('R', (), {'stdout': '', 'returncode': 1})(),
+    )
+    acts_nat = fdds.setup_fastdds_wifi_unicast()
+    assert len(acts_nat) == 1
+
+    # Verify Bridged + NAT generates valid FastDDS interfaceWhiteList XML excluding 10.0.2.15
+    monkeypatch.setattr(fdds, '_get_local_ipv4s', lambda: ['10.0.2.15', '192.168.1.77'])
+    acts_br = fdds.setup_fastdds_wifi_unicast(explicit_peer_ip='192.168.1.42')
+    assert len(acts_br) == 4
+    xml_path = os.environ.get('FASTRTPS_DEFAULT_PROFILES_FILE', '')
+    assert os.path.exists(xml_path)
+    with open(xml_path, 'r', encoding='utf-8') as f:
+        xml_txt = f.read()
+    assert '<address>192.168.1.77</address>' in xml_txt
+    assert '10.0.2.15' not in xml_txt

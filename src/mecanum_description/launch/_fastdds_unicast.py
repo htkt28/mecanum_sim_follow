@@ -1,4 +1,4 @@
-"""Automatic 26-port FastDDS Unicast Discovery helper for Wi-Fi / Hotspot routers."""
+"""Automatic 26-port FastDDS Unicast Discovery & VirtualBox GUI/Network helper."""
 
 import os
 import subprocess
@@ -7,16 +7,55 @@ from ament_index_python.packages import get_package_prefix
 from launch.actions import LogInfo, SetEnvironmentVariable
 
 
-def _get_local_ipv4s() -> set[str]:
-    """Return all local IPv4 addresses on this machine so we never target ourselves as peer."""
-    ips = {'127.0.0.1'}
+def is_virtualbox() -> bool:
+    """Return True when running inside an Oracle VirtualBox guest VM."""
+    for dmi_path in (
+        '/sys/devices/virtual/dmi/id/product_name',
+        '/sys/devices/virtual/dmi/id/sys_vendor',
+        '/sys/devices/virtual/dmi/id/board_name',
+    ):
+        try:
+            with open(dmi_path, 'r', encoding='utf-8') as f:
+                txt = f.read().lower()
+                if 'virtualbox' in txt or 'innotek' in txt:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def setup_virtualbox_gui_env() -> list:
+    """Apply X11 + software OpenGL fallbacks in VirtualBox so RViz2/Gazebo/OpenCV run cleanly."""
+    if not is_virtualbox():
+        return []
+
+    actions = []
+    if not os.environ.get('QT_QPA_PLATFORM'):
+        os.environ['QT_QPA_PLATFORM'] = 'xcb'
+        actions.append(SetEnvironmentVariable('QT_QPA_PLATFORM', 'xcb'))
+    if os.environ.get('VBOX_HW_GL', '0') != '1' and not os.environ.get('LIBGL_ALWAYS_SOFTWARE'):
+        os.environ['LIBGL_ALWAYS_SOFTWARE'] = '1'
+        actions.append(SetEnvironmentVariable('LIBGL_ALWAYS_SOFTWARE', '1'))
+    actions.append(
+        LogInfo(
+            msg='[VirtualBox-GUI] Auto-enabled QT_QPA_PLATFORM=xcb & LIBGL_ALWAYS_SOFTWARE=1 '
+            'to prevent RViz2/OpenCV VMSVGA black-screen crashes.'
+        )
+    )
+    return actions
+
+
+def _get_local_ipv4s() -> list[str]:
+    """Return all non-loopback IPv4 addresses on this machine in interface order."""
+    ips: list[str] = []
     try:
         res = subprocess.run(
             ['hostname', '-I'], capture_output=True, text=True, timeout=1.5, check=False
         )
         for tok in res.stdout.split():
-            if tok.count('.') == 3:
-                ips.add(tok.strip())
+            addr = tok.strip()
+            if addr.count('.') == 3 and not addr.startswith('127.') and addr not in ips:
+                ips.append(addr)
     except Exception:
         pass
     return ips
@@ -28,7 +67,7 @@ def _detect_ssh_remote_ipv4(local_ips: set[str]) -> str:
         val = os.environ.get(env_key, '').strip()
         if val:
             cand = val.split()[0].strip()
-            if cand.count('.') == 3 and cand not in local_ips:
+            if cand.count('.') == 3 and cand not in local_ips and not cand.startswith('10.0.2.'):
                 return cand
     try:
         res = subprocess.run(
@@ -44,15 +83,31 @@ def _detect_ssh_remote_ipv4(local_ips: set[str]) -> str:
                 remote = parts[3].rsplit(':', 1)[0].strip('[]')
                 if remote.startswith('::ffff:'):
                     remote = remote[7:]
-                if remote.count('.') == 3 and remote not in local_ips:
+                if (
+                    remote.count('.') == 3
+                    and remote not in local_ips
+                    and not remote.startswith('10.0.2.')
+                ):
                     return remote
     except Exception:
         pass
     return ''
 
 
-def setup_fastdds_wifi_unicast() -> list:
-    """Configure ROS_STATIC_PEERS + 26-port FastDDS XML so >4 nodes discover across Wi-Fi."""
+def _find_matching_local_ip(peer_ip: str, non_loop_ips: list[str]) -> str:
+    """Find the local Bridged/Wi-Fi IPv4 on the same /24 as peer_ip (avoids VirtualBox NAT)."""
+    peer_prefix = peer_ip.rsplit('.', 1)[0] + '.'
+    for ip in non_loop_ips:
+        if ip.startswith(peer_prefix):
+            return ip
+    for ip in non_loop_ips:
+        if not ip.startswith(('10.0.2.', '10.0.3.', '172.17.')):
+            return ip
+    return ''
+
+
+def setup_fastdds_wifi_unicast(explicit_peer_ip: str = '') -> list:
+    """Configure ROS_STATIC_PEERS + 26-port FastDDS XML + Bridged interface whitelist."""
     if os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE', '').strip().upper() == 'LOCALHOST':
         return []
 
@@ -61,14 +116,44 @@ def setup_fastdds_wifi_unicast() -> list:
     except ValueError:
         domain_id = 10
 
-    local_ips = _get_local_ipv4s()
-    peer_ip = _detect_ssh_remote_ipv4(local_ips)
+    non_loop_ips = _get_local_ipv4s()
+    local_ips = set(non_loop_ips) | {'127.0.0.1'}
+    vbox = is_virtualbox()
+    out_actions: list = []
+
+    # Warn immediately if VirtualBox VM only has NAT (10.0.2.x) and no Bridged LAN IP!
+    lan_ips = [ip for ip in non_loop_ips if not ip.startswith(('10.0.2.', '10.0.3.'))]
+    if vbox and non_loop_ips and not lan_ips:
+        out_actions.append(
+            LogInfo(
+                msg=(
+                    '[CANH BAO VIRTUALBOX] May ao dang o che do mang NAT ('
+                    f"{', '.join(non_loop_ips)}) -> KHONG THE nhan topic tu Raspberry Pi 5! "
+                    'Hay tat may ao -> Settings -> Network -> Adapter 1 -> Attached to: '
+                    'Bridged Adapter (chon card Wi-Fi) -> Advanced -> Promiscuous Mode: Allow All!'
+                )
+            )
+        )
+
+    peer_ip = ''
+    for cand_raw in (explicit_peer_ip, os.environ.get('PI5_IP', '')):
+        cand = cand_raw.strip()
+        if cand and cand.lower() != 'auto' and cand.count('.') == 3 and cand not in local_ips:
+            peer_ip = cand
+            break
+
+    if not peer_ip:
+        peer_ip = _detect_ssh_remote_ipv4(local_ips)
 
     if not peer_ip:
         existing_peers = os.environ.get('ROS_STATIC_PEERS', '')
         for tok in existing_peers.replace(',', ';').split(';'):
             tok = tok.strip()
-            if tok.count('.') == 3 and tok not in local_ips and not tok.startswith('127.'):
+            if (
+                tok.count('.') == 3
+                and tok not in local_ips
+                and not tok.startswith(('127.', '10.0.2.'))
+            ):
                 peer_ip = tok
                 break
 
@@ -103,7 +188,13 @@ def setup_fastdds_wifi_unicast() -> list:
                     pass
 
     if not peer_ip:
-        return []
+        return out_actions
+
+    matched_local_ip = _find_matching_local_ip(peer_ip, non_loop_ips)
+    whitelist_addrs = ['127.0.0.1']
+    if matched_local_ip and matched_local_ip not in whitelist_addrs:
+        whitelist_addrs.append(matched_local_ip)
+    wl_xml = '\n'.join(f'          <address>{a}</address>' for a in whitelist_addrs)
 
     base_port = 7400 + 250 * domain_id + 10
     locators = []
@@ -115,22 +206,56 @@ def setup_fastdds_wifi_unicast() -> list:
                 f'<port>{port}</port></udpv4></locator>'
             )
     locators_str = '\n'.join(locators)
-    xml_content = (
-        '<?xml version="1.0" encoding="UTF-8" ?>\n'
-        '<dds xmlns="http://www.eprosima.com">\n'
-        '  <profiles>\n'
-        '    <participant profile_name="wifi_unicast_26" is_default_profile="true">\n'
-        '      <rtps>\n'
-        '        <builtin>\n'
-        '          <initialPeersList>\n'
-        f'{locators_str}\n'
-        '          </initialPeersList>\n'
-        '        </builtin>\n'
-        '      </rtps>\n'
-        '    </participant>\n'
-        '  </profiles>\n'
-        '</dds>\n'
-    )
+
+    # If we have a clean matched LAN IP (critical when VirtualBox has NAT 10.0.2.15 + Bridged!),
+    # restrict FastDDS UDPv4 to 127.0.0.1 + Bridged LAN IP so 10.0.2.15 is never advertised!
+    if matched_local_ip:
+        xml_content = (
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<dds xmlns="http://www.eprosima.com">\n'
+            '  <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">\n'
+            '    <transport_descriptors>\n'
+            '      <transport_descriptor>\n'
+            '        <transport_id>wifi_udpv4</transport_id>\n'
+            '        <type>UDPv4</type>\n'
+            '        <interfaceWhiteList>\n'
+            f'{wl_xml}\n'
+            '        </interfaceWhiteList>\n'
+            '      </transport_descriptor>\n'
+            '    </transport_descriptors>\n'
+            '    <participant profile_name="wifi_unicast_26" is_default_profile="true">\n'
+            '      <rtps>\n'
+            '        <userTransports>\n'
+            '          <transport_id>wifi_udpv4</transport_id>\n'
+            '        </userTransports>\n'
+            '        <useBuiltinTransports>false</useBuiltinTransports>\n'
+            '        <builtin>\n'
+            '          <initialPeersList>\n'
+            f'{locators_str}\n'
+            '          </initialPeersList>\n'
+            '        </builtin>\n'
+            '      </rtps>\n'
+            '    </participant>\n'
+            '  </profiles>\n'
+            '</dds>\n'
+        )
+    else:
+        xml_content = (
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<dds xmlns="http://www.eprosima.com">\n'
+            '  <profiles>\n'
+            '    <participant profile_name="wifi_unicast_26" is_default_profile="true">\n'
+            '      <rtps>\n'
+            '        <builtin>\n'
+            '          <initialPeersList>\n'
+            f'{locators_str}\n'
+            '          </initialPeersList>\n'
+            '        </builtin>\n'
+            '      </rtps>\n'
+            '    </participant>\n'
+            '  </profiles>\n'
+            '</dds>\n'
+        )
 
     safe_ip = peer_ip.replace('.', '_')
     xml_path = f'/tmp/fastdds_wifi_d{domain_id}_{safe_ip}.xml'
@@ -138,21 +263,22 @@ def setup_fastdds_wifi_unicast() -> list:
         with open(xml_path, 'w', encoding='utf-8') as f:
             f.write(xml_content)
     except OSError:
-        return []
+        return out_actions
 
     static_peers = f'127.0.0.1;{peer_ip}'
     os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE'] = 'SUBNET'
     os.environ['ROS_STATIC_PEERS'] = static_peers
     os.environ['FASTRTPS_DEFAULT_PROFILES_FILE'] = xml_path
 
-    return [
+    out_actions.extend([
         SetEnvironmentVariable('ROS_AUTOMATIC_DISCOVERY_RANGE', 'SUBNET'),
         SetEnvironmentVariable('ROS_STATIC_PEERS', static_peers),
         SetEnvironmentVariable('FASTRTPS_DEFAULT_PROFILES_FILE', xml_path),
         LogInfo(
             msg=(
-                f'[Auto-WiFi-DDS] Connected 26-port Unicast <-> {peer_ip} '
-                f'(ROS_DOMAIN_ID={domain_id})'
+                f'[Auto-WiFi-DDS] Connected 26-port Unicast ({matched_local_ip or "auto"} '
+                f'<-> {peer_ip}, ROS_DOMAIN_ID={domain_id})'
             )
         ),
-    ]
+    ])
+    return out_actions

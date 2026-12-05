@@ -21,7 +21,10 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _fastdds_unicast import setup_fastdds_wifi_unicast  # noqa: E402, I100
+from _fastdds_unicast import (  # noqa: E402, I100
+    setup_fastdds_wifi_unicast,
+    setup_virtualbox_gui_env,
+)
 
 
 def generate_launch_description():
@@ -182,6 +185,11 @@ def generate_launch_description():
             default_value='15',
             description='Astra Pro RGB and Depth frame rate',
         ),
+        DeclareLaunchArgument(
+            'pi_ip',
+            default_value='auto',
+            description="Optional explicit Raspberry Pi 5 IP (or 'auto' discovery)",
+        ),
     ]
 
     def _build_nodes(context, *_a, **_k):
@@ -193,13 +201,15 @@ def generate_launch_description():
         cam_pitch = float(LaunchConfiguration('cam_pitch_deg').perform(context).strip())
         cmode_val = camera_mode.perform(context).strip().lower()
         foll_val = enable_follower.perform(context).strip().lower() in ('true', '1', 'yes')
+        explicit_pi = LaunchConfiguration('pi_ip').perform(context).strip()
+        vbox_gui_actions = list(setup_virtualbox_gui_env())
         dds_actions = (
-            list(setup_fastdds_wifi_unicast())
+            list(setup_fastdds_wifi_unicast(explicit_peer_ip=explicit_pi))
             if (cmode_val == 'remote_astra' or foll_val)
             else []
         )
 
-        return dds_actions + [
+        return vbox_gui_actions + dds_actions + [
             LogInfo(
                 msg=(
                     f'[Option2 Armless Rear-Mast] cam_x={cam_x:+.3f}m cam_y={cam_y:+.4f}m '

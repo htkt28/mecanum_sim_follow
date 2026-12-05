@@ -61,6 +61,25 @@ source install/setup.bash
 
 ---
 
+## 💻 Lưu ý Quan trọng nếu chạy trên Máy ảo VirtualBox
+
+Nếu máy bạn chạy Ubuntu 24.04 bên trong **Oracle VirtualBox** trên nền Windows, hãy thiết lập đúng 4 mục sau trước khi bật máy ảo (code dự án đã tích hợp sẵn bộ tự động chống sập đồ họa `QT_QPA_PLATFORM=xcb` + `LIBGL_ALWAYS_SOFTWARE=1` và tự lọc bỏ card NAT `10.0.2.x` khi phát hiện VirtualBox):
+
+1. **Card mạng (`Settings -> Network -> Adapter 1`) — BẮT BUỘC khi nối với Raspberry Pi 5:**
+   * Đổi `Attached to` từ `NAT` sang **`Bridged Adapter` (Card mạng Bắc cầu)**.
+   * Mục `Name`: chọn đúng **Card Wi-Fi** của máy Windows đang bắt chung mạng Wi-Fi / Hotspot với Raspberry Pi 5.
+   * Mở rộng `Advanced` -> đặt **`Promiscuous Mode: Allow All` (`Cho phép tất cả`)**.
+   * *Kiểm tra trong Ubuntu:* gõ `hostname -I` phải thấy dải IP cùng lớp với Pi 5 (ví dụ `192.168.x.x`), không phải `10.0.2.15`. Nếu mạng Wi-Fi trên Windows chặn quét tự động, có thể truyền thẳng IP của Pi 5 vào lệnh launch: `pi_ip:=192.168.x.x` (đồng thời chuyển mạng Wi-Fi trên Windows sang **Private Network** để Windows Firewall không chặn gói UDP của ROS 2).
+2. **CPU & RAM (`Settings -> System`):**
+   * Cấp tối thiểu **`4 CPU`** (hoặc ít nhất `2–3 CPU`) và **`4 GB – 8 GB RAM`** (node AI YOLO đã tự động giới hạn số luồng ONNX theo số nhân máy ảo để không gây đơ giao diện).
+3. **Đồ họa (`Settings -> Display`):**
+   * Kéo `Video Memory` lên kịch trần **`128 MB`**, chọn `VMSVGA` và **BỎ TÍCH `Enable 3D Acceleration`** (trình điều khiển 3D ảo của VirtualBox rất dễ làm sập RViz2/Gazebo; phần mềm đã tự bật kết xuất `llvmpipe` an toàn khi chạy trong VirtualBox).
+4. **Webcam / Cổng USB (`Devices -> Webcams`):**
+   * Nếu muốn test bằng Webcam Laptop: cài **VirtualBox Extension Pack** trên Windows, bật máy ảo lên rồi nhìn thanh menu của cửa sổ VirtualBox chọn **`Devices -> Webcams -> tích vào Webcam của máy`**, sau đó chạy `camera_mode:=webcam`.
+   * Với **Camera Orbbec Astra Pro**: **nên cắm trực tiếp vào cổng USB 3.0 của Raspberry Pi 5** rồi truyền nén qua Wi-Fi (`camera_mode:=remote_astra use_compressed:=true`), **không nên** passthrough USB Astra Pro xuyên qua VirtualBox vì bộ chia USB ảo dễ làm rớt băng thông ảnh Depth.
+
+---
+
 ## 🚀 2. Hướng dẫn Khởi chạy các Chế độ
 
 ### A. Xem mô hình 3D URDF (2 tầng không tay máy + cột sau 30 cm + cam ngang 0°) trên RViz2

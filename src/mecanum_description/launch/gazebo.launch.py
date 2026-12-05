@@ -1,16 +1,25 @@
 """Launch Gazebo Harmonic simulation, ros2_control, EKF IMU fusion, and /cmd_vel bridge."""
 
 import os
+import sys
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler
+from launch.actions import (
+    DeclareLaunchArgument,
+    IncludeLaunchDescription,
+    OpaqueFunction,
+    RegisterEventHandler,
+)
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _fastdds_unicast import setup_virtualbox_gui_env  # noqa: E402, I100
 
 
 def generate_launch_description():
@@ -169,6 +178,7 @@ def generate_launch_description():
         declare_y_cmd,
         declare_z_cmd,
         declare_yaw_cmd,
+        OpaqueFunction(function=lambda _ctx, *_a, **_k: setup_virtualbox_gui_env()),
         gazebo,
         node_robot_state_publisher,
         spawn_entity,
