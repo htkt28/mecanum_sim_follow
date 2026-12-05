@@ -85,6 +85,7 @@ class LidarScanFilter(Node):
 
         # 1. Cổng lọc cự ly hợp lệ, che phản xạ cột Camera sau đuôi & lọc cường độ bụi
         valid = np.isfinite(r) & (r >= min_r) & (r <= max_r)
+        mast_masked = np.zeros(n, dtype=bool)
         if mask_mast and angle_min is not None and angle_increment is not None:
             angles = float(angle_min) + np.arange(n, dtype=np.float64) * float(angle_increment)
             ang_diff = np.abs(
@@ -93,7 +94,8 @@ class LidarScanFilter(Node):
                     np.cos(angles - mast_center_rad),
                 )
             )
-            valid &= ~((ang_diff <= mast_half_rad) & (r <= mast_max_d))
+            mast_masked = (ang_diff <= mast_half_rad) & (r <= mast_max_d)
+            valid &= ~mast_masked
         has_int = (
             raw_intensities is not None
             and raw_intensities.size == n
@@ -162,12 +164,12 @@ class LidarScanFilter(Node):
                 # Nếu tia bên trái nhảy vọt ra nền xa (> ri + 0.25m) -> đệm 1 tia bảo vệ sườn trái
                 if (not math.isfinite(s_prev[i])) or (s_prev[i] > ri + leg_jump):
                     left_idx = (i - 1) % n
-                    if out[left_idx] > ri + leg_jump:
+                    if not mast_masked[left_idx] and out[left_idx] > ri + leg_jump:
                         out[left_idx] = ri + 0.01
                 # Nếu tia bên phải nhảy vọt ra nền xa (> ri + 0.25m) -> đệm 1 tia bảo vệ sườn phải
                 if (not math.isfinite(s_next[i])) or (s_next[i] > ri + leg_jump):
                     right_idx = (i + 1) % n
-                    if out[right_idx] > ri + leg_jump:
+                    if not mast_masked[right_idx] and out[right_idx] > ri + leg_jump:
                         out[right_idx] = ri + 0.01
             smoothed = out
 

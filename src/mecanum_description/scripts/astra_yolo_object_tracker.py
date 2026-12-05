@@ -230,10 +230,44 @@ def classify_object_color_and_feat(
     return color_name, feat
 
 
+def infer_expected_color_from_class(cls_name: str) -> str | None:
+    """Infer canonical HSV color label from a custom class name if color-coded."""
+    low = cls_name.strip().lower()
+    if 'do' in low:
+        return 'DO'
+    if 'vang' in low:
+        return 'VANG'
+    if 'xanh_la' in low:
+        return 'XANH_LA'
+    if 'bien' in low or 'duong' in low:
+        return 'XANH_DUONG'
+    return None
+
+
+def reconcile_color_coded_class(
+    cls_id: int, cls_name: str, col_name: str, class_names: list[str]
+) -> tuple[int, str, str]:
+    """Reconcile YOLO cube class with verified core HSV color under white-balance shifts."""
+    exp_col = infer_expected_color_from_class(cls_name)
+    if col_name == 'KHAC':
+        return cls_id, cls_name, (exp_col if exp_col is not None else col_name)
+    if exp_col is not None and exp_col != col_name:
+        for idx, cand_name in enumerate(class_names):
+            if infer_expected_color_from_class(cand_name) == col_name:
+                return idx, cand_name, col_name
+    return cls_id, cls_name, col_name
+
+
 class ObjectTrack3D:
     """Maintain 3D trajectory, velocity, YOLO class, color, and appearance of an object."""
 
-    def __init__(self, track_id: int, det: dict, now: float) -> None:
+    def __init__(
+        self,
+        track_id: int,
+        det: dict,
+        now: float,
+        world_xy: tuple[float, float] | None = None,
+    ) -> None:
         """Create a new tracked 3D object."""
         self.id = track_id
         self.cls_id = det['cls_id']
@@ -244,6 +278,10 @@ class ObjectTrack3D:
         self.box_vel = np.zeros(2, dtype=np.float32)
         self.pos = det['pos_3d'].copy()
         self.vel = np.zeros(3, dtype=np.float64)
+        self.world_xy: tuple[float, float] | None = (
+            world_xy if world_xy is not None else det.get('world_xy')
+        )
+        self.world_vel = np.zeros(2, dtype=np.float64)
         self.w_m = det['w_m']
         self.h_m = det['h_m']
         self.feat = det['feat'].copy()
@@ -262,16 +300,36 @@ class ObjectTrack3D:
         pred_box = self.box + np.array([dx, dy, dx, dy], dtype=np.float32)
         return pred_3d, pred_box
 
-    def update(self, det: dict, now: float, motion_thresh: float) -> None:
-        """Update filtered 3D pose, velocity, and appearance."""
+    def update(
+        self,
+        det: dict,
+        now: float,
+        motion_thresh: float,
+        world_xy: tuple[float, float] | None = None,
+    ) -> None:
+        """Update filtered 3D pose, ego-motion-compensated velocity, and appearance."""
         dt = now - self.last_seen
         new_pos = det['pos_3d']
         new_box = det['box']
+        new_wxy = world_xy if world_xy is not None else det.get('world_xy')
 
         if 0.01 < dt < 0.6:
             inst_vel = (new_pos - self.pos) / dt
             self.vel = 0.60 * self.vel + 0.40 * inst_vel
-            self.speed_3d = float(np.linalg.norm(self.vel))
+            if self.world_xy is not None and new_wxy is not None:
+                inst_wvel = np.array(
+                    [
+                        (float(new_wxy[0]) - float(self.world_xy[0])) / dt,
+                        (float(new_wxy[1]) - float(self.world_xy[1])) / dt,
+                    ],
+                    dtype=np.float64,
+                )
+                self.world_vel = 0.60 * self.world_vel + 0.40 * inst_wvel
+                self.speed_3d = float(
+                    math.hypot(self.world_vel[0], self.world_vel[1], self.vel[1])
+                )
+            else:
+                self.speed_3d = float(np.linalg.norm(self.vel))
             if self.speed_3d >= motion_thresh:
                 self.moving_hits = min(12, self.moving_hits + 1)
             else:
@@ -288,6 +346,14 @@ class ObjectTrack3D:
             self.box_vel = 0.60 * self.box_vel + 0.40 * ((new_c - old_c) / dt).astype(np.float32)
 
         self.pos = 0.30 * self.pos + 0.70 * new_pos
+        if new_wxy is not None:
+            if self.world_xy is None:
+                self.world_xy = (float(new_wxy[0]), float(new_wxy[1]))
+            else:
+                self.world_xy = (
+                    0.30 * float(self.world_xy[0]) + 0.70 * float(new_wxy[0]),
+                    0.30 * float(self.world_xy[1]) + 0.70 * float(new_wxy[1]),
+                )
         self.box = 0.25 * self.box + 0.75 * new_box
         self.w_m = 0.5 * self.w_m + 0.5 * det['w_m']
         self.h_m = 0.5 * self.h_m + 0.5 * det['h_m']
@@ -731,7 +797,6 @@ class AstraYoloObjectTracker(Node):
         if len(idxs) == 0:
             return []
 
-        expected_col = {0: 'DO', 1: 'VANG', 2: 'XANH_LA', 3: 'XANH_DUONG'}
         results = []
         for i in np.array(idxs).flatten():
             wi = float(x2[i] - x1[i])
@@ -747,7 +812,9 @@ class AstraYoloObjectTracker(Node):
             ci = int(cand_cls[i])
             if cf < conf_th:
                 det_col, _ = classify_object_color_and_feat(bgr_640x480, box)
-                if det_col == 'KHAC' or (ci in expected_col and det_col != expected_col[ci]):
+                cls_lbl = self.class_names[ci] if 0 <= ci < len(self.class_names) else ''
+                exp_col = infer_expected_color_from_class(cls_lbl)
+                if det_col == 'KHAC' or (exp_col is not None and det_col != exp_col):
                     continue
             results.append((box, ci, cf))
         return results
@@ -910,6 +977,12 @@ class AstraYoloObjectTracker(Node):
 
     def _update_tracks(self, detections: list[dict], now: float) -> None:
         """Associate current YOLO object detections to 3D ObjectTracks."""
+        det_world_xys: list[tuple[float, float] | None] = [
+            det['world_xy']
+            if 'world_xy' in det
+            else (self._cam_to_world_xy(det['pos_3d']) if self.odom_ready else None)
+            for det in detections
+        ]
         motion_th = float(self.get_parameter('motion_speed_thresh').value)
         stale = [tid for tid, tr in self.tracks.items() if (now - tr.last_seen) > 1.0]
         for tid in stale:
@@ -939,14 +1012,18 @@ class AstraYoloObjectTracker(Node):
         pairs.sort(key=lambda x: x[0])
         for _, tid, di in pairs:
             if tid in unmatched_tr and di in unmatched_det:
-                self.tracks[tid].update(detections[di], now, motion_th)
+                self.tracks[tid].update(
+                    detections[di], now, motion_th, world_xy=det_world_xys[di]
+                )
                 unmatched_tr.remove(tid)
                 unmatched_det.remove(di)
 
         for di in sorted(unmatched_det):
             tid = self.next_id
             self.next_id += 1
-            self.tracks[tid] = ObjectTrack3D(tid, detections[di], now)
+            self.tracks[tid] = ObjectTrack3D(
+                tid, detections[di], now, world_xy=det_world_xys[di]
+            )
 
     def _resolve_target(self, now: float) -> ObjectTrack3D | None:
         """Handle Click-Lock, Strict 3D Track Ownership, and Auto Motion-Lock."""
@@ -1099,15 +1176,10 @@ class AstraYoloObjectTracker(Node):
                 else f'cls_{cls_id}'
             )
             col_name, feat = classify_object_color_and_feat(bgr, box)
-            low_cls = cls_name.lower()
-            if 'do' in low_cls:
-                col_name = 'DO'
-            elif 'vang' in low_cls:
-                col_name = 'VANG'
-            elif 'xanh_la' in low_cls:
-                col_name = 'XANH_LA'
-            elif 'bien' in low_cls or 'duong' in low_cls:
-                col_name = 'XANH_DUONG'
+            if self.is_custom_model:
+                cls_id, cls_name, col_name = reconcile_color_coded_class(
+                    cls_id, cls_name, col_name, self.class_names
+                )
             detections.append({
                 'box': box,
                 'cls_id': cls_id,
@@ -1253,18 +1325,21 @@ class AstraYoloObjectTracker(Node):
         self.status_pub.publish(st)
         self.marker_pub.publish(markers)
 
-        out_img = self.bridge.cv2_to_imgmsg(vis, encoding='bgr8')
-        out_img.header.stamp = stamp
-        out_img.header.frame_id = opt_frame
-        self.debug_pub.publish(out_img)
+        if self.debug_pub.get_subscription_count() > 0:
+            out_img = self.bridge.cv2_to_imgmsg(vis, encoding='bgr8')
+            out_img.header.stamp = stamp
+            out_img.header.frame_id = opt_frame
+            self.debug_pub.publish(out_img)
 
-        ok_jpg, buf_jpg = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
-        if ok_jpg:
-            comp = CompressedImage()
-            comp.header = out_img.header
-            comp.format = 'jpeg'
-            comp.data = buf_jpg.tobytes()
-            self.debug_comp_pub.publish(comp)
+        if self.debug_comp_pub.get_subscription_count() > 0:
+            ok_jpg, buf_jpg = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+            if ok_jpg:
+                comp = CompressedImage()
+                comp.header.stamp = stamp
+                comp.header.frame_id = opt_frame
+                comp.format = 'jpeg'
+                comp.data = buf_jpg.tobytes()
+                self.debug_comp_pub.publish(comp)
 
         if self.show_gui:
             if not self.gui_ready:

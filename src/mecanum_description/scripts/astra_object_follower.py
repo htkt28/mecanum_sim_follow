@@ -121,6 +121,19 @@ def scale_holonomic_wheel_cap(
     return vx, vy, wz
 
 
+def filter_target_box_obstacles(
+    obs_xy: list[tuple[float, float]],
+    target_xy: tuple[float, float],
+    clear_r: float = 0.19,
+) -> list[tuple[float, float]]:
+    """Exclude LiDAR hits on the target box itself so DWB does not repel away from the goal."""
+    if not obs_xy:
+        return []
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    r2 = clear_r * clear_r
+    return [(ox, oy) for ox, oy in obs_xy if (ox - tx) ** 2 + (oy - ty) ** 2 > r2]
+
+
 def wrap_angle(angle: float) -> float:
     """Normalize angle in radians into [-pi, pi]."""
     return math.atan2(math.sin(angle), math.cos(angle))
@@ -1181,6 +1194,7 @@ class AstraMecanumFollower(Node):
         lookahead = float(self.get_parameter('lookahead_dist_m').value)
 
         self.planner.update_from_points(self.scan_obs_base, (gx, gy))
+        dwb_obs = filter_target_box_obstacles(self.scan_obs_base, (gx, gy), clear_r=0.19)
         sx, sy_goal = self.planner.select_standoff_goal(
             gx, gy, d_des, self.scan_obs_base, prefer_side=self.detour_side
         )
@@ -1219,7 +1233,7 @@ class AstraMecanumFollower(Node):
                     raw_vx, raw_vy, raw_wz, dwb_local_plan = self.dwb.compute_velocity(
                         self.prev_vx, self.prev_vy, self.prev_wz,
                         subgoal_xy=(sx, sy_goal), box_xy=(gx, gy), ref_path=ref_path,
-                        obs_xy=self.scan_obs_base, max_vx=max_vx, max_vy=max_vy, max_wz=max_wz,
+                        obs_xy=dwb_obs, max_vx=max_vx, max_vy=max_vy, max_wz=max_wz,
                         max_rev=0.11, max_wheel_v=max_wheel_v, direct_clear=True,
                     )
             else:
@@ -1245,7 +1259,7 @@ class AstraMecanumFollower(Node):
                     raw_vx, raw_vy, raw_wz, dwb_local_plan = self.dwb.compute_velocity(
                         self.prev_vx, self.prev_vy, self.prev_wz,
                         subgoal_xy=subgoal, box_xy=(gx, gy), ref_path=planned,
-                        obs_xy=self.scan_obs_base, max_vx=max_vx, max_vy=max_vy, max_wz=max_wz,
+                        obs_xy=dwb_obs, max_vx=max_vx, max_vy=max_vy, max_wz=max_wz,
                         max_rev=0.11, max_wheel_v=max_wheel_v, direct_clear=False,
                     )
             self._publish_dwb_plan(dwb_local_plan)

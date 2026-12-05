@@ -69,7 +69,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'camera_mode',
             default_value='astra',
-            description="Camera source: 'astra', 'remote_astra', or 'webcam'",
+            description="Camera source: 'astra', 'remote_astra', 'gazebo', or 'webcam'",
         ),
         DeclareLaunchArgument(
             'use_compressed',
@@ -207,11 +207,15 @@ def generate_launch_description():
         cam_pitch = float(LaunchConfiguration('cam_pitch_deg').perform(context).strip())
         cmode_val = camera_mode.perform(context).strip().lower()
         foll_val = enable_follower.perform(context).strip().lower() in ('true', '1', 'yes')
+        sim_val = (
+            use_sim_time.perform(context).strip().lower() in ('true', '1', 'yes')
+            or cmode_val == 'gazebo'
+        )
         explicit_pi = LaunchConfiguration('pi_ip').perform(context).strip()
         vbox_gui_actions = list(setup_virtualbox_gui_env())
         dds_actions = (
             list(setup_fastdds_wifi_unicast(explicit_peer_ip=explicit_pi))
-            if (cmode_val == 'remote_astra' or foll_val)
+            if (not sim_val and (cmode_val == 'remote_astra' or foll_val))
             else []
         )
 
@@ -219,7 +223,7 @@ def generate_launch_description():
             LogInfo(
                 msg=(
                     f'[Option2 Armless Rear-Mast] cam_x={cam_x:+.3f}m cam_y={cam_y:+.4f}m '
-                    f'pitch={cam_pitch:.1f}deg flip180={resolved_flip}'
+                    f'pitch={cam_pitch:.1f}deg flip180={resolved_flip} sim={sim_val}'
                 )
             ),
             Node(
@@ -228,6 +232,7 @@ def generate_launch_description():
                 name='astra_yolo_object_tracker',
                 output='screen',
                 parameters=[{
+                    'use_sim_time': sim_val,
                     'camera_mode': camera_mode,
                     'use_compressed': use_compressed,
                     'show_gui': show_gui,
@@ -250,7 +255,7 @@ def generate_launch_description():
                 name='astra_custom_object_follower',
                 output='screen',
                 parameters=[{
-                    'use_sim_time': ParameterValue(use_sim_time, value_type=bool),
+                    'use_sim_time': sim_val,
                     'controller_mode': controller_mode,
                     'nav2_global_frame': nav2_global_frame,
                     'target_dist_m': target_dist,

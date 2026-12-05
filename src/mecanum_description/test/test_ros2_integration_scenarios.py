@@ -203,8 +203,18 @@ def test_esp32_bridge_pty_burst_reset_zupt_and_watchdog(monkeypatch):
             fake_now[0] += 0.05
         assert node.cmd_active is False
         assert node.sent_cmd == (0.0, 0.0, 0.0)
-        # Drain PTY tx and confirm final zero command was transmitted
-        tx_cmds = os.read(master_fd, 8192).decode('ascii', errors='ignore')
+        # Drain PTY tx completely and confirm final zero command was transmitted
+        os.set_blocking(master_fd, False)
+        tx_chunks = []
+        while True:
+            try:
+                chunk = os.read(master_fd, 8192)
+                if not chunk:
+                    break
+                tx_chunks.append(chunk)
+            except BlockingIOError:
+                break
+        tx_cmds = b''.join(tx_chunks).decode('ascii', errors='ignore')
         assert 'V,0.000,0.000,0.000\n' in tx_cmds
     finally:
         if node is not None:
@@ -867,6 +877,25 @@ def test_urdf_xacro_geometry_matches_control_and_lidar_clearance():
     lidar_x = ch_xyz[0] + lidar_xyz[0]
     assert lidar_x == pytest.approx(-0.01, abs=1e-5)
 
+    # Gazebo RGB-D sensor must exist on camera_link and obstacles.sdf must have 4 target boxes
+    assert 'name="astra_rgbd"' in xml_text and 'type="rgbd_camera"' in xml_text
+    sdf_path = os.path.join(PKG_ROOT, 'worlds', 'obstacles.sdf')
+    with open(sdf_path, 'r', encoding='utf-8') as f:
+        sdf_txt = f.read()
+    for box_link in ('box_hop_do', 'box_hop_vang', 'box_hop_xanh_la', 'box_hop_xanh_bien'):
+        assert box_link in sdf_txt
+
+    bridge_path = os.path.join(PKG_ROOT, 'config', 'gz_bridge.yaml')
+    with open(bridge_path, 'r', encoding='utf-8') as f:
+        bridge_txt = f.read()
+    for req_topic in (
+        '/camera/color/image_raw',
+        '/camera/depth/image_raw',
+        '/camera/depth/camera_info',
+        '/scan_raw',
+    ):
+        assert req_topic in bridge_txt
+
 
 def test_virtualbox_nat_skip_and_fastdds_interface_whitelist(monkeypatch):
     """Verify VirtualBox NAT (10.0.2.x) is skipped and FastDDS whitelists Bridged LAN IP."""
@@ -912,3 +941,70 @@ def test_virtualbox_nat_skip_and_fastdds_interface_whitelist(monkeypatch):
         xml_txt = f.read()
     assert '<address>192.168.1.77</address>' in xml_txt
     assert '10.0.2.15' not in xml_txt
+
+
+def test_motion_lock_ignores_stationary_box_when_robot_drives(monkeypatch):
+    """Verify ego-motion compensation prevents false MOTION-LOCK on static boxes while driving."""
+    fake_now = [600.0]
+    monkeypatch.setattr(tracker.time, 'monotonic', lambda: fake_now[0])
+
+    node = tracker.AstraYoloObjectTracker()
+    node.show_gui = False
+    node.auto_lock_box = False
+    node.auto_lock_moving = True
+
+    try:
+        feat = np.zeros(64, dtype=np.float32)
+        feat[0] = 1.0
+        box_wx, box_wy = 1.80, 0.20
+
+        # 1. Robot drives & rotates past a STATIONARY world box -> must NOT trigger MOTION-LOCK
+        for step in range(6):
+            fake_now[0] += 0.10
+            rx = 0.03 * step
+            ry = -0.015 * step
+            ryaw = 0.04 * step
+            node._ekf_odom_cb(_make_odom_msg(rx, ry, ryaw))
+            x_opt, z_opt = node._world_to_cam_xz(box_wx, box_wy)
+            det = {
+                'box': np.array([260.0, 180.0, 360.0, 280.0], dtype=np.float32),
+                'cls_id': 0,
+                'cls_name': 'hop_do',
+                'color_name': 'DO',
+                'conf': 0.91,
+                'pos_3d': np.array([x_opt, 0.0, z_opt], dtype=np.float64),
+                'center_px': (310, 230),
+                'w_m': 0.10,
+                'h_m': 0.10,
+                'feat': feat.copy(),
+            }
+            node._update_tracks([det], fake_now[0])
+            assert node._resolve_target(fake_now[0]) is None
+            assert node.locked_active is False
+
+        # 2. Now the box genuinely moves in world frame (+0.30 m/s in Y) -> MUST lock!
+        locked = None
+        for step in range(1, 6):
+            fake_now[0] += 0.10
+            rx = 0.18 + 0.02 * step
+            ryaw = 0.20
+            node._ekf_odom_cb(_make_odom_msg(rx, -0.075, ryaw))
+            x_opt, z_opt = node._world_to_cam_xz(box_wx, box_wy + 0.03 * step)
+            det = {
+                'box': np.array([260.0, 180.0, 360.0, 280.0], dtype=np.float32),
+                'cls_id': 0,
+                'cls_name': 'hop_do',
+                'color_name': 'DO',
+                'conf': 0.93,
+                'pos_3d': np.array([x_opt, 0.0, z_opt], dtype=np.float64),
+                'center_px': (310, 230),
+                'w_m': 0.10,
+                'h_m': 0.10,
+                'feat': feat.copy(),
+            }
+            node._update_tracks([det], fake_now[0])
+            locked = node._resolve_target(fake_now[0])
+        assert locked is not None and locked.cls_name == 'hop_do'
+        assert node.locked_active is True
+    finally:
+        node.destroy_node()

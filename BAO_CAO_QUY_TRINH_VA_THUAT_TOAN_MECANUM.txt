@@ -1,94 +1,95 @@
 ================================================================================
-BÁO CÁO TỔNG HỢP ĐỀ TÀI: HỆ THỐNG XE TỰ HÀNH ĐA HƯỚNG 4 BÁNH MECANUM
-TRÊN NỀN TẢNG ROS 2 JAZZY & GAZEBO HARMONIC
-Workspace: /home/huyqn/mecanum_sim_ws
+BÁO CÁO TỔNG HỢP ĐỀ TÀI: HỆ THỐNG ROBOT TỰ HÀNH ĐA HƯỚNG 4 BÁNH MECANUM 2 TẦNG
+ỨNG DỤNG THỊ GIÁC AI (YOLO11n + RGB-D) BÁM KHỐI HỘP MÀU & TRÁNH VẬT CẢN 3-DOF
+TRÊN NỀN TẢNG ROS 2 JAZZY, GAZEBO HARMONIC & RASPBERRY PI 5 + ESP32
+Workspace: ~/mecanum_sim_follow
 ================================================================================
 
 MỤC LỤC:
   I.   SƠ ĐỒ KIẾN TRÚC LUỒNG DỮ LIỆU TỔNG THỂ
-  II.  QUY TRÌNH THỰC HIỆN ĐỀ TÀI TỪ ĐẦU ĐẾN HIỆN TẠI (6 GIAI ĐOẠN)
+  II.  QUY TRÌNH THỰC HIỆN ĐỀ TÀI (7 GIAI ĐOẠN TỪ MÔ PHỎNG ĐẾN THỰC TẾ)
   III. PHÂN TÍCH CHI TIẾT CÁC THUẬT TOÁN & CÔNG THỨC TOÁN HỌC ĐÃ ÁP DỤNG
-       1. Động học Thuận & Nghịch Robot 4 bánh Mecanum (Holonomic Kinematics)
+       1. Động học Thuận & Nghịch Robot 4 bánh Mecanum + Kẹp trần chống trượt
        2. Mô phỏng Ma sát Dị hướng (Anisotropic Coulomb Friction) trên Gazebo
-       3. Hợp nhất Cảm biến bằng Bộ lọc Kalman Mở rộng (EKF - robot_localization)
-       4. Lập bản đồ Pose-Graph SLAM & Tối ưu hóa Đồ thị Ceres (SLAM Toolbox)
-       5. Định vị Monte Carlo Thích nghi Đa hướng (AMCL - OmniMotionModel)
-       6. Bản đồ Chi phí Đa lớp (Layered Costmap 2D) & Quy hoạch đường đi A*
-       7. Điều khiển Dự báo Tích phân Đường dẫn Đa hướng (MPPI Controller - Omni)
-       8. Làm mượt Vận tốc (VelocitySmoother) & Giám sát Va chạm (CollisionMonitor)
-  IV.  BẢNG ÁNH XẠ THUẬT TOÁN VÀ FILE CẤU HÌNH TRONG WORKSPACE
+       3. Hợp nhất Cảm biến bằng Bộ lọc Kalman Mở rộng (EKF) & Khử trôi ZUPT
+       4. Bộ lọc LiDAR Bảo toàn Biên, Che Cột Sau & Gia cố Chân bàn (LD14)
+       5. Lập bản đồ Pose-Graph SLAM & Tối ưu hóa Đồ thị Ceres (SLAM Toolbox)
+       6. Định vị AMCL Đa hướng, Bản đồ Chi phí Đa lớp & Điều khiển Nav2 MPPI/DWB
+       7. Thị giác AI YOLO11n + Lọc Chênh trội RGB/HSV & Bù vùng mù Pinhole RGB-D
+       8. Quy hoạch Cục bộ Rolling-Grid Inflated A* & 3-DOF Holonomic DWB (Box-SDF)
+  IV.  BẢNG ÁNH XẠ THUẬT TOÁN VÀ FILE MÃ NGUỒN TRONG WORKSPACE
+  V.   TRIỂN KHAI PHẦN CỨNG THỰC TẾ (SIM-TO-REAL DEPLOYMENT)
 
 ================================================================================
 I. SƠ ĐỒ KIẾN TRÚC LUỒNG DỮ LIỆU TỔNG THỂ
 ================================================================================
 
-  +--------------------------------------------------------------------------+
-  | 1. TẦNG VẬT LÝ & CẢM BIẾN (Gazebo Harmonic / Phần cứng thực tế)          |
-  |  - Mô hình URDF/Xacro (robot_core.xacro, lidar.xacro, imu.xacro)         |
-  |  - Encoder 4 bánh Mecanum  ---> Vận tốc góc thực tế (w_FL, w_FR, w_RL, w_RR)
-  |  - LiDAR LDobot LD14       ---> Quét 360 độ (6 Hz, 383 mẫu, 0.15m - 8.0m)|
-  |  - IMU 6 trục MPU6050      ---> Vận tốc góc gz & Góc hướng Yaw (100 Hz)  |
-  +--------------------------------------------------------------------------+
-                 |                               |                   |
-      (Encoder: /wheel/odom)             (IMU: /imu/data)     (LiDAR: /scan)
-                 v                               v                   |
-  +--------------------------------------------------------------+   |
-  | 2. TẦNG HỢP NHẤT CẢM BIẾN EKF (robot_localization - 50 Hz)   |   |
-  |  - Lấy vận tốc dài (vx, vy) từ Encoder 4 bánh                |   |
-  |  - Lấy góc hướng (yaw) & vận tốc góc (vyaw) từ MPU6050       |   |
-  |  - Xuất Odometry chuẩn (/odom) & phát TF (odom -> base_link) |   |
-  +--------------------------------------------------------------+   |
-                                 |                                   |
-                         (/odom & TF odom)                           |
-                                 v                                   v
-  +--------------------------------------------------------------------------+
-  | 3. TẦNG LẬP BẢN ĐỒ & ĐỊNH VỊ TOÀN CỤC (SLAM Toolbox / AMCL)             |
-  |  - Chế độ SLAM: Pose-Graph SLAM + Ceres Solver ---> Bản đồ 2D (/map)     |
-  |  - Chế độ Nav2: AMCL (OmniMotionModel) + Map Server ---> TF (map -> odom)|
-  +--------------------------------------------------------------------------+
-                                 |
-                     (TF: map -> odom -> base_link)
-                                 v
-  +--------------------------------------------------------------------------+
-  | 4. TẦNG ĐIỀU HƯỚNG TỰ HÀNH ĐA HƯỚNG (Nav2 Holonomic Stack)               |
-  |  - Layered Costmap 2D (Static + Obstacle/Voxel + Inflation Layer)        |
-  |  - Global Planner (NavfnPlanner - Thuật toán A*) ---> Quỹ đạo (/plan)    |
-  |  - Local Controller (MPPI Controller - Mô hình Omni 2000 quỹ đạo)        |
-  |  - Velocity Smoother (3 trục vx, vy, wz) & Collision Monitor             |
-  +--------------------------------------------------------------------------+
-                                 |
-                     (Lệnh vận tốc /cmd_vel: Twist)
-                                 v
-  +--------------------------------------------------------------------------+
-  | 5. TẦNG ĐIỀU KHIỂN ĐỘNG HỌC (twist_stamper + MecanumDriveController)     |
-  |  - Chuyển đổi Twist -> TwistStamped (/mecanum_base_controller/reference) |
-  |  - Động học Nghịch Mecanum ---> Lệnh vận tốc góc 4 bánh (w1, w2, w3, w4) |
-  +--------------------------------------------------------------------------+
+  +----------------------------------------------------------------------------+
+  | 1. TẦNG VẬT LÝ & CẢM BIẾN (Gazebo Harmonic / Raspberry Pi 5 + ESP32)       |
+  |  - Mô hình URDF 2 tầng không tay máy + cột sau 30cm + Astra Pro ngang 0°   |
+  |  - ESP32 (PCNT 1320 xung/vòng + 4x PID 40Hz) <--> esp32_bridge.py          |
+  |  - LiDAR LDobot LD14 (6 Hz, 383 mẫu, 0.15m - 8.0m) -> lidar_scan_filter.py |
+  |  - IMU 6 trục MPU6050 (khử trôi ZUPT)              -> /imu/data            |
+  |  - Camera RGB-D Orbbec Astra Pro (640x480 @ 15Hz)  -> pi5_astra_rgbd_stream|
+  +----------------------------------------------------------------------------+
+            |                        |                       |              |
+   (/wheel/odom: RK2)          (/imu/data: gz)            (/scan)    (JPEG + PNG16)
+            v                        v                       |              |
+  +----------------------------------------------------+     |              |
+  | 2. TẦNG HỢP NHẤT CẢM BIẾN EKF (ekf_node - 50 Hz)   |     |              |
+  |  - Lấy vận tốc tịnh tiến [vx, vy] từ /wheel/odom   |     |              |
+  |  - Lấy vận tốc góc [vyaw] từ /imu/data (yaw=false) |     |              |
+  |  - Xuất /odom chuẩn & phát TF (odom -> base_link)  |     |              |
+  +----------------------------------------------------+     |              |
+                             |                               |              |
+         +-------------------+-------------------+           |              |
+         | (Chế độ Bản đồ SLAM / Tự hành Nav2)   |           |              v
+         v                                       v           |   +---------------------+
+  +------------------------------------+   +-------------+   |   | 3B. THỊ GIÁC AI 3D  |
+  | 3A. SLAM Toolbox (0.03m) / AMCL    |   | Odometry &  |<--+   | astra_yolo_object_  |
+  |  - Pose-Graph SLAM + Ceres Solver  |   | LiDAR Guard |   |   | tracker.py: YOLO11n |
+  |  - AMCL OmniMotionModel            |   +-------------+   |   | + RGB/HSV + Pinhole |
+  |  - Navfn A* + MPPI Omni / Nav2-DWB |          |          |   | + Bù Odom MotionLock|
+  |  - VelocitySmoother + CollisionMon |          v          v   +---------------------+
+  +------------------------------------+   +-------------------------------------------+
+                   |                       | 4B. BÁM HỘP ĐA HƯỚNG & NÉ VẬT CẢN 3-DOF   |
+                   |                       |  astra_object_follower.py (20 Hz):        |
+                   |                       |  - Bộ nhớ mục tiêu Odom 18s (tau = 0.70s) |
+                   |                       |  - Rolling-Grid Inflated A* + Standoff    |
+                   |                       |  - 3-DOF Holonomic DWB (Box-SDF) + Gaze   |
+                   +-----------+-----------+-------------------------------------------+
+                               |
+                    (Lệnh vận tốc /cmd_vel: Twist [vx, vy, wz])
+                               v
+  +----------------------------------------------------------------------------+
+  | 5. TẦNG CHẤP HÀNH ĐỘNG HỌC MECANUM                                         |
+  |  - Gazebo: twist_stamper -> MecanumDriveController (50 Hz)                 |
+  |  - Thực tế: esp32_bridge.py (Slew-rate + Wheel Cap) -> ESP32 4x BTS7960    |
+  +----------------------------------------------------------------------------+
 
 
 ================================================================================
-II. QUY TRÌNH THỰC HIỆN ĐỀ TÀI TỪ ĐẦU ĐẾN HIỆN TẠI (6 GIAI ĐOẠN)
+II. QUY TRÌNH THỰC HIỆN ĐỀ TÀI (7 GIAI ĐOẠN)
 ================================================================================
 
-GIAI ĐOẠN 1: Thiết kế Mô hình Cơ khí 3D (URDF/Xacro) & Vật lý Bánh xe Mecanum
+GIAI ĐOẠN 1: Thiết kế Cơ khí 3D URDF 2 Tầng Không Tay Máy & Vật lý Mecanum
 --------------------------------------------------------------------------------
 * Các file liên quan:
   - src/mecanum_description/urdf/robot_core.xacro
   - src/mecanum_description/launch/display.launch.py
-  - src/mecanum_description/rviz/display.rviz
-* Các bước đã thực hiện:
-  1. Khai báo kích thước hình học khung gầm (chassis: 0.30 x 0.24 x 0.11 m,
-     nặng 4.4 kg) và 4 bánh xe Mecanum (bán kính r = 0.0485 m, dày 0.048 m,
-     nặng 0.15 kg/bánh; khoảng cách đặt bánh Lx = 0.125 m, Ly = 0.150 m).
-  2. Xây dựng các macro tự động tính ma trận quán tính (inertial_box,
-     inertial_cylinder) và hạ thấp trọng tâm thân xe xuống z = -0.05 m để
-     chống lật khi xe trượt ngang hoặc tăng/giảm tốc đột ngột.
-  3. Chuẩn hóa cây tọa độ TF theo REP-105: giữ base_link làm gốc để bảo toàn
-     hệ quy chiếu vật lý trong Gazebo, đồng thời gắn cố định base_footprint
-     vào base_link ngay trong URDF.
-  4. Mô phỏng đặc tính trượt chéo 45 độ của con lăn Mecanum trong Gazebo
-     Harmonic bằng va chạm hình cầu (sphere collision) kết hợp vector hướng
-     ma sát dị hướng fdir1.
+* Nội dung thực hiện:
+  1. Thiết kế khung xe 2 tầng không tay máy theo đúng số đo thực tế:
+     - Tầng 1: 30 x 24 x 2.0 cm (z: 8.0 -> 10.0 cm), 4 trụ chống cao 8.0 cm.
+     - Tầng 2: 20 x 24 x 3.0 cm (z: 18.0 -> 21.0 cm, lùi đuôi x: -15.0 -> +5.0 cm),
+       khối lượng thân chính 4.2 kg, hạ trọng tâm xuống z = -0.03 m trong khung chassis.
+     - Cụm Camera cột sau: Cột vuông 2.0 x 2.0 x 30.0 cm ốp sát mặt sau Tầng 2
+       (x: -17.0 -> -15.0 cm, z: 18.0 -> 48.0 cm), đế 6.0 x 5.5 x 1.4 cm và thân
+       Orbbec Astra Pro (16.5 x 4.0 x 3.0 cm, nặng 0.18 kg) đặt song song mặt đất
+       (pitch = 0.0 độ), tâm quang học RGB tại (-0.113, +0.0125, 0.511) m.
+     - 4 bánh Mecanum: bán kính r = 0.0485 m, dày 0.048 m, nặng 0.15 kg/bánh;
+       tọa độ đặt bánh Lx = 0.125 m, Ly = 0.150 m (Lx + Ly = 0.275 m).
+  2. Mô phỏng ma sát dị hướng 45 độ của con lăn Mecanum trong Gazebo Harmonic
+     bằng va chạm hình cầu (sphere collision) kết hợp vector fdir1.
 
 GIAI ĐOẠN 2: Tích hợp Hệ thống Điều khiển ros2_control & Cầu nối Vận tốc
 --------------------------------------------------------------------------------
@@ -96,78 +97,84 @@ GIAI ĐOẠN 2: Tích hợp Hệ thống Điều khiển ros2_control & Cầu n�
   - src/mecanum_description/urdf/ros2_control.xacro
   - src/mecanum_description/config/controllers.yaml
   - src/mecanum_description/launch/gazebo.launch.py
-* Các bước đã thực hiện:
-  1. Tích hợp plugin phần cứng gz_ros2_control/GazeboSimSystem điều khiển
-     vận tốc góc (velocity command interface, dải [-30, 30] rad/s) cho 4 bánh.
-  2. Cấu hình joint_state_broadcaster và mecanum_drive_controller hoạt động
-     ở tần số 50 Hz, đồng bộ khoảng cách hình học Lx + Ly = 0.275 m.
-  3. Thiết lập reference_timeout = 0.5 s để khắc phục lỗi tự động reset vận tốc
-     sau mỗi 20ms trên ROS 2 Jazzy và đảm bảo tự phanh an toàn khi mất tín hiệu.
-  4. Tích hợp node twist_stamper tự động chuyển đổi bản tin /cmd_vel (Twist)
-     từ Teleop hoặc Nav2 sang TwistStamped cho bộ điều khiển Mecanum.
+* Nội dung thực hiện:
+  1. Tích hợp gz_ros2_control/GazeboSimSystem điều khiển vận tốc góc [-30, 30] rad/s.
+  2. Cấu hình joint_state_broadcaster và mecanum_base_controller ở 50 Hz, đặt
+     reference_timeout = 0.5 s và giới hạn vận tốc/gia tốc chống trượt bánh
+     (vx in [-0.20, 0.22] m/s, vy in [-0.18, 0.18] m/s, wz in [-0.55, 0.55] rad/s).
+  3. Tích hợp twist_stamper chuyển /cmd_vel (Twist) sang TwistStamped.
 
-GIAI ĐOẠN 3: Mô hình hóa Bản sao số (Digital Twin) cho LiDAR LD14 & IMU MPU6050
+GIAI ĐOẠN 3: Mô hình hóa Cảm biến LiDAR LD14, IMU MPU6050 & Lọc Quét Thực Tế
 --------------------------------------------------------------------------------
 * Các file liên quan:
   - src/mecanum_description/urdf/lidar.xacro
   - src/mecanum_description/urdf/imu.xacro
-  - src/mecanum_description/config/gz_bridge.yaml
-* Các bước đã thực hiện:
-  1. LiDAR LDobot LD14: Mô phỏng đúng kích thước thực (bán kính tháp quay 27mm,
-     cao 38.8mm, nặng 143g), tốc độ quét 6 Hz, tốc độ lấy mẫu 2300 điểm/s
-     (~383 mẫu/vòng 360 độ), tầm đo 0.15m - 8.0m kèm nhiễu Gaussian +-1cm.
-  2. IMU 6 trục MPU6050 (module GY-521): Đặt tại tâm xoay base_link (x=0, y=0)
-     để triệt tiêu gia tốc hướng tâm, tần số xuất 100 Hz qua topic /imu/data,
-     mô phỏng nhiễu nhiệt và độ trôi bias thực tế của con quay hồi chuyển
-     (stddev = 0.00087 rad/s) và gia tốc kế (stddev = 0.039 m/s^2).
-  3. Cấu hình ros_gz_bridge chuyển tiếp /clock, /scan và /imu/data từ Gazebo
-     sang ROS 2.
+  - src/mecanum_description/scripts/lidar_scan_filter.py
+* Nội dung thực hiện:
+  1. LiDAR LDobot LD14 đặt trên Tầng 2 tại x = -0.01 m (xoay yaw = pi rad khớp chiều
+     lắp thực tế), tốc độ quét 6 Hz, 383 mẫu/vòng, tầm đo 0.15m - 8.0m.
+  2. Xây dựng bộ lọc lidar_scan_filter.py che phản xạ cột camera sau đuôi xe
+     (+-12 độ quanh 0 độ, r <= 0.24 m), khử tia ma (veil removal), lọc trơn bảo
+     toàn cạnh tường và gia cố các chân bàn mảnh (< 1.80 m).
+  3. IMU MPU6050 đặt tại tâm mặt trên Tầng 1 (x = 0, y = 0), xuất 100 Hz.
 
-GIAI ĐOẠN 4: Hợp nhất Cảm biến (Sensor Fusion) bằng Bộ lọc Kalman Mở rộng (EKF)
+GIAI ĐOẠN 4: Hợp nhất Cảm biến EKF & Khử trôi Con quay ZUPT
 --------------------------------------------------------------------------------
 * Các file liên quan:
   - src/mecanum_description/config/ekf.yaml
-  - src/mecanum_description/config/controllers.yaml
-  - src/mecanum_description/launch/gazebo.launch.py
-* Các bước đã thực hiện:
-  1. Tắt phát TF trực tiếp từ bánh xe (enable_odom_tf: false) và chuyển
-     Odometry thô của bánh xe sang topic /wheel/odom.
-  2. Triển khai node ekf_filter_node (gói robot_localization) chạy ở 50 Hz,
-     chế độ phẳng 2D (two_d_mode: true):
-     - Chỉ lấy vận tốc tịnh tiến (vx, vy) từ Encoder 4 bánh (/wheel/odom).
-     - Lấy góc hướng (yaw) và vận tốc góc (vyaw) từ Gyroscope MPU6050 (/imu/data).
-     - Xuất Odometry đã lọc ra /odom và phát TF (odom -> base_link) chống trượt.
+  - src/mecanum_description/scripts/esp32_bridge.py
+* Nội dung thực hiện:
+  1. Tắt phát TF trực tiếp từ bánh xe (enable_odom_tf: false), xuất Odometry bánh xe
+     vào /wheel/odom bằng tích phân RK2 trên biến thiên góc quay encoder.
+  2. Bộ lọc EKF (50 Hz, two_d_mode: true) hợp nhất [vx, vy] từ /wheel/odom và duy
+     nhất vận tốc góc [vyaw] đã khử trôi ZUPT từ /imu/data (đặt yaw = false để tránh
+     double-counting cùng một nguồn Gyroscope), phát TF odom -> base_link.
 
-GIAI ĐOẠN 5: Xây dựng Thế giới Ảo có Vật cản & Lập Bản đồ với SLAM Toolbox
+GIAI ĐOẠN 5: Lập Bản đồ Pose-Graph SLAM & Điều hướng Đa hướng Nav2
 --------------------------------------------------------------------------------
 * Các file liên quan:
   - src/mecanum_description/worlds/obstacles.sdf
   - src/mecanum_description/config/slam_params.yaml
-  - src/mecanum_description/launch/slam.launch.py
-  - src/mecanum_description/maps/my_gazebo_map.yaml & .pgm
-* Các bước đã thực hiện:
-  1. Thiết kế phòng thử nghiệm 10m x 10m có tường bao, vách chữ L, cột trụ tròn
-     và hành lang hẹp bất đối xứng để kiểm thử trượt ngang và tránh đa nghĩa
-     hình học khi định vị.
-  2. Tinh chỉnh SLAM Toolbox (chế độ online_async) khớp với tầm đo 8.0m của
-     LD14, cập nhật quét mỗi khi xe dịch chuyển 0.2m hoặc xoay 0.2 rad, và
-     lưu thành công bản đồ tĩnh độ phân giải 0.05 m/pixel.
+  - src/mecanum_description/config/nav2_params.yaml
+  - src/mecanum_description/config/nav2_params_dwb.yaml
+* Nội dung thực hiện:
+  1. Tinh chỉnh SLAM Toolbox độ phân giải mịn 0.03 m/pixel, cập nhật mỗi 0.12 m dịch
+     chuyển hoặc 0.10 rad xoay.
+  2. Cấu hình AMCL (OmniMotionModel), Costmap đa lớp (local 0.025 m/ô, global 0.03 m/ô,
+     footprint bảo vệ cột sau [-0.19, 0.18] x [-0.18, 0.18] m, inflation_radius = 0.55 m),
+     quy hoạch toàn cục Navfn A* và 2 cấu hình điều khiển cục bộ: MPPI Omni (2000 quỹ đạo)
+     và DWB Local Planner.
 
-GIAI ĐOẠN 6: Điều hướng Tự hành Đa hướng (Holonomic Navigation) với Nav2
+GIAI ĐOẠN 6: Thị giác AI YOLO11n + RGB/HSV & Bám Khối Hộp Màu 3-DOF DWB
 --------------------------------------------------------------------------------
 * Các file liên quan:
-  - src/mecanum_description/config/nav2_params.yaml
-  - src/mecanum_description/launch/navigation.launch.py
-  - src/mecanum_description/rviz/mecanum.rviz
-* Các bước đã thực hiện:
-  1. Cấu hình AMCL sử dụng mô hình chuyển động đa hướng nav2_amcl::OmniMotionModel
-     và tự động khởi tạo vị trí ban đầu set_initial_pose: true tại (0, 0, 0)
-     để tránh lỗi timeout của global_costmap khi mới bật Nav2.
-  2. Mở khóa ngưỡng vận tốc ngang min_y_velocity_threshold = 0.001 m/s và
-     mở giới hạn vận tốc trục Y trong velocity_smoother.
-  3. Cấu hình bộ điều khiển dự báo MPPI Controller ở chế độ Omni kết hợp
-     TwirlingCritic và PathAngleCritic (mode 2) giúp xe di chuyển đa hướng
-     mượt mà qua hành lang hẹp.
+  - src/mecanum_description/scripts/astra_dataset_collector.py
+  - src/mecanum_description/scripts/local_yolo_labeler.py
+  - src/mecanum_description/scripts/train_custom_yolo.py
+  - src/mecanum_description/scripts/astra_yolo_object_tracker.py
+  - src/mecanum_description/scripts/astra_object_follower.py
+* Nội dung thực hiện:
+  1. Xây dựng chuỗi công cụ thu thập ảnh, gán nhãn và huấn luyện YOLO11n Local 100%
+     kèm thuật toán chia tách khối thời gian phân tầng (stratified_temporal_split)
+     chống rò rỉ dữ liệu giữa các khung hình liên tiếp.
+  2. Triển khai node nhận diện kết hợp YOLO11n ONNX + kiểm chứng chênh trội kênh màu
+     RGB/HSV chống ngược sáng, tự hiệu chuẩn kích thước Pinhole bù vùng mù Depth và
+     bù chuyển động thân xe theo Odom cho chế độ Auto-Motion Lock.
+  3. Triển khai bộ điều khiển bám mục tiêu 3 chế độ (dwb, nav2_dwb, astar_pid) kết hợp
+     Rolling-Grid Inflated A*, 3-DOF Holonomic DWB (Box-SDF) và bộ nhớ Odom 18 giây.
+
+GIAI ĐOẠN 7: Triển khai Thực tế Phân tán Pi 5 - Laptop & Kiểm thử Tự động (33 Tests)
+--------------------------------------------------------------------------------
+* Các file liên quan:
+  - esp32_mecanum_firmware/src/main.cpp
+  - src/mecanum_description/scripts/pi5_astra_rgbd_streamer.py
+  - src/mecanum_description/launch/_fastdds_unicast.py
+  - src/mecanum_description/test/test_mecanum_algorithms.py
+  - src/mecanum_description/test/test_ros2_integration_scenarios.py
+* Nội dung thực hiện:
+  1. Stream nén RGB JPEG + Depth 16-bit PNG không mất dữ liệu từ Pi 5 qua Wi-Fi cùng
+     cơ chế tự động mở kênh 26-port FastDDS Unicast (hỗ trợ cả máy ảo VirtualBox).
+  2. Xây dựng 33 bài kiểm thử tự động (Unit + ROS 2 Closed-Loop Integration + PTY Serial).
 
 
 ================================================================================
@@ -175,309 +182,201 @@ III. PHÂN TÍCH CHI TIẾT CÁC THUẬT TOÁN & CÔNG THỨC TOÁN HỌC ĐÃ �
 ================================================================================
 
 --------------------------------------------------------------------------------
-1. THUẬT TOÁN ĐỘNG HỌC THUẬN & NGHỊCH ROBOT 4 BÁNH MECANUM (HOLONOMIC KINEMATICS)
+1. ĐỘNG HỌC THUẬN/NGHỊCH 4 BÁNH MECANUM & KẸP TRẦN CHỐNG TRƯỢT CON LĂN
 --------------------------------------------------------------------------------
-Nằm trong bộ điều khiển mecanum_drive_controller, thuật toán thực hiện ánh xạ
-giữa vector vận tốc thân xe [vx, vy, wz]^T tại tâm base_link và vận tốc góc của
-4 bánh xe [w_FL, w_FR, w_RL, w_RR]^T.
+* Thông số hình học: r = 0.0485 m, Lx = 0.125 m, Ly = 0.150 m, L = Lx + Ly = 0.275 m.
 
-* Thông số hình học của xe:
-  - Bán kính bánh xe: r = 0.0485 m
-  - Nửa khoảng cách trục trước - sau: Lx = 0.125 m
-  - Nửa khoảng cách bánh trái - phải: Ly = 0.150 m
-  - Tổng hình chiếu tâm bánh: L = Lx + Ly = 0.125 + 0.150 = 0.275 m
-
-a) Phương trình Động học Nghịch (Inverse Kinematics - Tính tốc độ 4 motor):
-   Khi nhận lệnh vận tốc mong muốn (vx, vy, wz) từ /cmd_vel:
-
+a) Động học Nghịch (Inverse Kinematics):
      w_FL = (1 / r) * [ vx - vy - (Lx + Ly) * wz ]
      w_FR = (1 / r) * [ vx + vy + (Lx + Ly) * wz ]
      w_RL = (1 / r) * [ vx + vy - (Lx + Ly) * wz ]
      w_RR = (1 / r) * [ vx - vy + (Lx + Ly) * wz ]
 
-   Ý nghĩa vật lý:
-   - Đi thẳng (vx > 0, vy = 0, wz = 0): Cả 4 bánh quay tiến cùng tốc độ, thành
-     phần lực ngang của các con lăn 45 độ tự triệt tiêu lẫn nhau.
-   - Trượt ngang sang trái (vx = 0, vy > 0, wz = 0): Cặp chéo (FR, RL) quay tiến,
-     cặp chéo (FL, RR) quay lùi; lực dọc triệt tiêu, hợp lực đẩy xe sang trái.
-   - Xoay tại chỗ (vx = 0, vy = 0, wz > 0): Hai bánh phải quay tiến, hai bánh
-     trái quay lùi.
+b) Kẹp trần Vận tốc Từng Bánh bảo toàn Tỷ lệ Hướng (Proportional Anti-Slip Scaling):
+   Để không bánh nào vượt ngưỡng trượt v_wheel_max (0.28 m/s trên cầu nối ESP32,
+   0.24 m/s khi bám mục tiêu):
+     v_peak = |vx| + |vy| + (Lx + Ly) * |wz|
+     Nếu v_peak > v_wheel_max:
+       s = v_wheel_max / v_peak
+       (vx, vy, wz) <- (s * vx, s * vy, s * wz)
 
-b) Phương trình Động học Thuận (Forward Kinematics - Tính Odometry từ Encoder):
-   Từ tốc độ góc thực tế đo được trên 4 bánh (w_FL, w_FR, w_RL, w_RR):
+c) Động học Thuận theo Biến thiên Góc Encoder (Delta-Angle RK2 Odometry):
+   Thay vì tích phân vận tốc đã qua lọc thông thấp dễ bị trễ pha, esp32_bridge.py
+   tích phân trực tiếp quãng đường vi phân ds_i = r * (theta_{i,k} - theta_{i,k-1}):
+     dx_b  = 0.25 * ( ds_FL + ds_FR + ds_RL + ds_RR )
+     dy_b  = 0.25 * (-ds_FL + ds_FR + ds_RL - ds_RR )
+     d_yaw = (-ds_FL + ds_FR - ds_RL + ds_RR ) / (4 * (Lx + Ly))
 
-     vx = (r / 4) * (  w_FL + w_FR + w_RL + w_RR )
-     vy = (r / 4) * ( -w_FL + w_FR + w_RL - w_RR )
-     wz = (r / (4 * (Lx + Ly))) * ( -w_FL + w_FR - w_RL + w_RR )
-
-   Tư thế của xe (x, y, yaw) trong hệ tọa độ odom được tích phân theo phương
-   pháp Runge-Kutta bậc 2 (RK2) ở mỗi chu kỳ dt = 0.02s (50 Hz):
-
-     yaw_mid = yaw_{k-1} + 0.5 * wz * dt
-     x_k     = x_{k-1}   + (vx * cos(yaw_mid) - vy * sin(yaw_mid)) * dt
-     y_k     = y_{k-1}   + (vx * sin(yaw_mid) + vy * cos(yaw_mid)) * dt
-     yaw_k   = yaw_{k-1} + wz * dt
-
+   Tích phân Runge-Kutta bậc 2 (RK2):
+     yaw_mid = yaw_{k-1} + 0.5 * d_yaw
+     x_k     = x_{k-1}   + dx_b * cos(yaw_mid) - dy_b * sin(yaw_mid)
+     y_k     = y_{k-1}   + dx_b * sin(yaw_mid) + dy_b * cos(yaw_mid)
+     yaw_k   = wrap_pi(yaw_{k-1} + d_yaw)
 
 --------------------------------------------------------------------------------
-2. THUẬT TOÁN MÔ PHỎNG MA SÁT DỊ HƯỚNG (ANISOTROPIC COULOMB FRICTION)
+2. MÔ PHỎNG MA SÁT DỊ HƯỚNG (ANISOTROPIC COULOMB FRICTION) TRÊN GAZEBO
 --------------------------------------------------------------------------------
-Trên bánh Mecanum thật, các con lăn thụ động (passive rollers) đặt nghiêng 45 độ
-so với trục quay của bánh. Khi tiếp xúc với mặt sàn:
-  - Phương vuông góc với trục con lăn: Con lăn bị khóa cứng -> hệ số ma sát lớn
-    (mu = 2.0), đóng vai trò truyền lực đẩy cho xe.
-  - Phương dọc theo trục con lăn: Con lăn lăn tự do trên bạc đạn -> hệ số ma sát
-    triệt tiêu (mu2 = 0.0).
-
-Trong robot_core.xacro, Gazebo Harmonic (engine vật lý DART) sử dụng hình cầu
-tiếp xúc 1 điểm kết hợp vector chỉ phương của lực ma sát chính fdir1 trong hệ
-tọa độ base_link:
-  - Cặp bánh Trước-Trái (FL) & Sau-Phải (RR): fdir1 = [1, -1, 0] (góc -45 độ)
-  - Cặp bánh Trước-Phải (FR) & Sau-Trái (RL): fdir1 = [1,  1, 0] (góc +45 độ)
-
-Nhờ thuật toán phân tách ma sát theo phương fdir1 này, mô phỏng đạt độ chính xác
-vật lý cao mà không cần vẽ hàng chục khớp quay con lăn gây nặng CPU.
-
+Trong robot_core.xacro, đặc tính con lăn thụ động 45 độ được mô hình hóa bằng
+tiếp xúc cầu (mu = 2.0 vuông góc trục con lăn, mu2 = 0.0 dọc trục con lăn) với
+vector chỉ phương fdir1 biểu diễn trong base_link:
+  - Cặp Trước-Trái (FL) & Sau-Phải (RR): fdir1 = [1, -1, 0]
+  - Cặp Trước-Phải (FR) & Sau-Trái (RL): fdir1 = [1,  1, 0]
 
 --------------------------------------------------------------------------------
-3. THUẬT TOÁN HỢP NHẤT CẢM BIẾN BẰNG BỘ LỌC KALMAN MỞ RỘNG (EKF)
+3. HỢP NHẤT CẢM BIẾN EKF (50 Hz) & THUẬT TOÁN KHỬ TRÔI CON QUAY ZUPT
 --------------------------------------------------------------------------------
-Bánh xe Mecanum khi trượt ngang có độ trượt con lăn (roller slip) đáng kể, làm
-cho góc hướng (yaw) tính từ Encoder bị trôi nhanh khi xe xoay. Ngược lại, con
-quay hồi chuyển (Gyroscope) trên MPU6050 đo vận tốc góc trực tiếp mà không phụ
-thuộc vào ma sát mặt sàn.
+a) Thuật toán ZUPT (Zero-Velocity Update) trong esp32_bridge.py:
+   - Khi xe đứng yên (không có lệnh /cmd_vel và |vx| < 0.002, |vy| < 0.002,
+     |wz| < 0.005): trong 40 mẫu đầu tính trung bình cộng khởi tạo b_gz, sau đó
+     cập nhật thích nghi theo nhiệt độ (khi |gz_raw - b_gz| < 0.08 rad/s):
+       b_gz(k) = 0.95 * b_gz(k-1) + 0.05 * gz_raw(k),   gz_clean = 0.0
+   - Khi xe chuyển động:
+       gz_clean = gz_raw - b_gz   (áp ngưỡng chết |gz_clean| < 0.008 -> 0.0)
 
-Bộ lọc EKF (ekf_filter_node trong ekf.yaml) chạy ở tần số 50 Hz với chế độ
-phẳng 2D (two_d_mode: true), ước lượng vector trạng thái 6 chiều:
-
-     X_k = [ x,  y,  yaw,  vx,  vy,  vyaw ]^T
-
-Thuật toán gồm 2 bước lặp liên tục mỗi 20ms:
-
-a) Bước Dự báo (Prediction Step):
-   Dự báo trạng thái kế tiếp dựa trên mô hình động học phi tuyến f(X_{k-1}) và
-   cập nhật ma trận hiệp phương sai sai số P_k(-) thông qua ma trận Jacobian
-   F_k = df/dX:
-
-     P_k(-) = F_k * P_{k-1} * F_k^T + Q_k   (với Q_k là nhiễu quá trình)
-
-b) Bước Cập nhật Đo lường (Measurement Update Step):
-   - Khi nhận /wheel/odom (từ 4 Encoder): Chỉ trích xuất [vx, vy] (bỏ qua yaw
-     và vyaw của bánh xe để tránh sai số trượt).
-   - Khi nhận /imu/data (từ MPU6050 ở 100 Hz): Trích xuất [yaw, vyaw] từ
-     con quay hồi chuyển.
-   - Tính hệ số lợi Kalman (Kalman Gain) K_k và cập nhật trạng thái tối ưu:
-
-     K_k = P_k(-) * H_k^T * [ H_k * P_k(-) * H_k^T + R_k ]^(-1)
-     X_k = X_k(-) + K_k * [ Z_k - H_k * X_k(-) ]
-     P_k = (I - K_k * H_k) * P_k(-)
-
+b) Bộ lọc Kalman Mở rộng (ekf.yaml):
+   Ước lượng vector trạng thái phẳng X_k = [x, y, yaw, vx, vy, vyaw]^T:
+   - Từ /wheel/odom: chỉ cập nhật [vx, vy] (bỏ yaw/vyaw bánh xe do trượt con lăn).
+   - Từ /imu/data: chỉ cập nhật [vyaw] (đặt yaw = false để tránh double-counting
+     tích phân số của cùng một cảm biến Gyroscope, giữ hiệp phương sai chuẩn xác).
 
 --------------------------------------------------------------------------------
-4. THUẬT TOÁN POSE-GRAPH SLAM & TỐI ƯU HÓA CERES SOLVER (SLAM TOOLBOX)
+4. BỘ LỌC LIDAR BẢO TOÀN BIÊN, CHE CỘT SAU & GIA CỐ CHÂN BÀN (lidar_scan_filter.py)
 --------------------------------------------------------------------------------
-Được cấu hình trong slam_params.yaml, SLAM Toolbox sử dụng phương pháp Đồ thị
-Tư thế (Pose-Graph SLAM) kết hợp khớp quét tương quan (Correlation Scan Matcher):
-
-1. Xây dựng Đồ thị Tư thế (Graph Construction):
-   - Mỗi khi xe đi được >= 0.2m hoặc xoay >= 0.2 rad, một Đỉnh (Node) mới mang
-     tọa độ X_i = [x_i, y_i, yaw_i]^T cùng dữ liệu quét LD14 (383 tia, tầm 8.0m)
-     được thêm vào đồ thị.
-   - Giữa 2 đỉnh liên tiếp có một Cạnh (Edge) lưu phép biến đổi tương đối Z_ij
-     tính từ EKF Odometry và được tinh chỉnh bằng thuật toán Correlation Scan
-     Matching (quét lưới tương quan chéo trong vùng 0.5m, độ phân giải 1cm).
-
-2. Phát hiện Khép vòng (Loop Closure Detection):
-   - Khi xe di chuyển lại gần khu vực cũ trong bán kính 3.0m, thuật toán so khớp
-     thô - tinh (Coarse-to-Fine) kiểm tra phép quét hiện tại với các đỉnh trong
-     quá khứ. Nếu độ trùng khớp vượt ngưỡng 0.45, một cạnh khép vòng được nối
-     giữa đỉnh hiện tại và đỉnh cũ.
-
-3. Tối ưu hóa Bình phương Tối thiểu Phi tuyến (Ceres Solver):
-   - Bộ giải Google Ceres sử dụng thuật toán Levenberg-Marquardt kết hợp phân rã
-     ma trận thưa Sparse Normal Cholesky (SPARSE_NORMAL_CHOLESKY) và bộ tiền
-     điều kiện Schur-Jacobi để cực tiểu hóa tổng sai số trên toàn bộ các cạnh:
-
-     min Sum_{(i,j)} [ e_ij(X_i, X_j)^T * Omega_ij * e_ij(X_i, X_j) ]
-
-   - Kết quả là toàn bộ bản đồ được nắn thẳng và khử sạch sai số tích lũy.
-
+Xử lý chuỗi tia quét LDobot LD14 qua 4 tầng nối tiếp:
+  1. Cổng cự ly [0.14m, 8.0m], lọc cường độ phản xạ (>= 15) và mặt nạ tự che
+     cột camera sau đuôi xe (góc |theta - 0°| <= 12°, r <= 0.24 m trong laser_frame).
+  2. Khử tia ma mép vật cản (Shadow/Veil Removal) khi tia k nằm lơ lửng giữa tia
+     k-1 và k+1 với bước nhảy > 0.12 m, đồng thời xóa hạt bụi cô lập cường độ yếu.
+  3. Lọc thông thấp 5 điểm có điều kiện đồng phẳng (|r_j - r_i| <= 0.055 m) với
+     trọng số [0.12, 0.24, 0.28, 0.24, 0.12] giúp phẳng tường mà không nhòe góc cửa.
+  4. Gia cố chân bàn mảnh ở cự ly gần (<= 1.80 m): đệm bảo vệ 1 tia sườn (+0.01 m)
+     ngăn hiện tượng Raytrace Clearing của Costmap xóa mất chân bàn 1-2 tia, có
+     khóa bảo vệ không ghi đè vào vùng mặt nạ cột sau.
 
 --------------------------------------------------------------------------------
-5. THUẬT TOÁN ĐỊNH VỊ MONTE CARLO THÍCH NGHI ĐA HƯỚNG (AMCL - OMNIMOTIONMODEL)
+5. POSE-GRAPH SLAM (SLAM TOOLBOX) & ĐIỀU HƯỚNG ĐA HƯỚNG NAV2
 --------------------------------------------------------------------------------
-Khi chạy tự hành trên bản đồ tĩnh my_gazebo_map.yaml, AMCL ước lượng tư thế của
-xe trong hệ tọa độ map bằng Bộ lọc Hạt (Particle Filter) với 500 - 2000 hạt:
-
-1. Mô hình Chuyển động Đa hướng (nav2_amcl::OmniMotionModel):
-   Khác với xe 2 bánh vi sai chỉ có tiến và xoay, OmniMotionModel phân rã chuyển
-   động của xe Mecanum thành 3 thành phần độc lập: dịch dọc (dx), dịch ngang
-   strafe (dy) và xoay (dyaw), đồng thời lấy mẫu nhiễu Gaussian theo 5 hệ số
-   alpha1..alpha5 = 0.2 để dịch chuyển đám mây hạt theo đúng quỹ đạo trượt ngang.
-
-2. Mô hình Đo lường Trường Hợp lý (Likelihood Field Model):
-   Chiếu 60 tia laser từ LD14 của mỗi hạt lên bản đồ tĩnh. Khoảng cách d_k từ
-   điểm cuối tia laser đến vật cản gần nhất trên bản đồ được dùng để tính xác
-   suất (trọng số w) của hạt đó theo hàm phân phối chuẩn exp(-d_k^2 / (2*sigma^2)).
-
-3. Lấy mẫu lại Thích nghi (KLD-Sampling):
-   Tự động dùng nhiều hạt (tới 2000 hạt) khi độ bất định vị trí cao và thu gọn
-   về 500 hạt khi đám mây hạt đã hội tụ chặt quanh vị trí thực của xe.
-
+  - SLAM Toolbox (slam_params.yaml): Đồ thị tư thế kết hợp Ceres Solver
+    (LEVENBERG_MARQUARDT + SPARSE_NORMAL_CHOLESKY), độ phân giải 0.03 m/pixel,
+    thêm node mỗi 0.12 m hoặc 0.10 rad, bán kính khép vòng 3.0 m.
+  - AMCL Đa hướng: nav2_amcl::OmniMotionModel (500 - 2000 hạt, 60 tia Likelihood).
+  - Costmap 2D & Navfn A*: Khung bao thực tế [[-0.19, +-0.18], [0.18, +-0.18]] m,
+    local_costmap 0.025 m/ô, global_costmap 0.03 m/ô, inflation_radius = 0.55 m.
+  - Điều khiển Nav2: Hỗ trợ cả MPPI Omni (2000 quỹ đạo x 56 bước, TwirlingCritic,
+    PathAngleCritic mode 2) trong nav2_params.yaml và DWBLocalPlanner trong
+    nav2_params_dwb.yaml, đi kèm VelocitySmoother và CollisionMonitor 2 vòng.
 
 --------------------------------------------------------------------------------
-6. BẢN ĐỒ CHI PHÍ ĐA LỚP (LAYERED COSTMAP 2D) & QUY HOẠCH ĐƯỜNG ĐI TOÀN CỤC A*
+6. THỊ GIÁC AI YOLO11n + CHÊNH TRỘI RGB/HSV & BÙ VÙNG MÙ PINHOLE RGB-D
 --------------------------------------------------------------------------------
-a) Bản đồ Chi phí Đa lớp (Local & Global Costmap - độ phân giải 0.05m/ô):
-   Kết hợp 3 lớp dữ liệu chồng lên nhau:
-   - Static Layer: Vật cản cố định từ bản đồ tĩnh (/map).
-   - Obstacle / Voxel Layer: Chướng ngại vật thời gian thực từ LiDAR LD14 (/scan).
-   - Inflation Layer: Thổi phồng vùng an toàn quanh vật cản với bán kính
-     inflation_radius = 0.45m theo hàm suy giảm mũ:
-
-       Cost(d) = exp( -3.0 * (d - r_inscribed) ) * 252
-
-     kết hợp đa giác khung bao thực tế của xe (footprint: 0.36m x 0.36m).
-
-b) Quy hoạch Đường đi Toàn cục bằng Thuật toán A* (NavfnPlanner, use_astar: true):
-   Tìm đường đi tối ưu từ vị trí hiện tại S tới điểm đích G trên global_costmap
-   bằng cách mở rộng các ô lưới theo hàm đánh giá:
-
-       f(n) = g(n) + h(n)
-
-   Trong đó:
-   - g(n): Tổng chi phí đường đi tích lũy từ S tới ô n (cộng cả khoảng cách hình
-     học và chi phí vùng lạm phát Cost(n) để giữ đường đi cách xa tường).
-   - h(n): Khoảng cách Euclid ước lượng từ ô n tới đích G, giúp thuật toán hướng
-     thẳng về phía đích nhanh gấp nhiều lần thuật toán Dijkstra.
-   - Sau đó SimpleSmoother làm trơn đường gấp khúc thành quỹ đạo /plan mượt mà.
-
+Được cài đặt trong astra_yolo_object_tracker.py:
+  1. Suy luận hai ngưỡng kết hợp kiểm chứng sắc độ:
+     - Mạng YOLO11n (custom_objects.onnx, đầu vào 1x3x480x640) lọc NMS với ngưỡng
+       thấp low_conf = 0.18; các khung có độ tin cậy trong [0.18, 0.40) được kiểm
+       chứng chéo bằng phân bố màu lõi 55% (RGB channel dominance + HSV) và bổ trợ
+       bởi nhánh bắt khối hộp HSV Fallback khi ánh sáng yếu hoặc ngược sáng.
+  2. Phép chiếu Pinhole 3D & Tự hiệu chuẩn bù vùng mù Depth (< 0.6 m):
+     - Khi có Depth hợp lệ Z_depth (trung vị ROI 22%-42%), hệ thống cập nhật EMA
+       đường chéo thực của hộp: D_cal <- 0.8 * D_cal + 0.2 * (d_px * Z_depth / fx).
+     - Khi hộp tiến sát vào vùng mù hồng ngoại của Astra Pro, chiều sâu được nội
+       suy liền mạch không giật cục: Z_mono = D_cal * fx / d_px.
+     - Tọa độ 3D trong khung quang học:
+         X_opt = (c_u - c_x) * Z / f_x,   Y_opt = (c_v - c_y) * Z / f_y
+  3. Bù chuyển động thân xe trong hệ Odom cho Auto-Motion Lock:
+     - Chuyển tọa độ hộp từ khung quang học sang hệ quy chiếu thế giới odom:
+         x_b = Z_opt * cos(pitch) - Y_opt * sin(pitch) + dx_cam
+         y_b = -X_opt + dy_cam
+         x_w = x_odom + x_b * cos(yaw) - y_b * sin(yaw)
+         y_w = y_odom + x_b * sin(yaw) + y_b * cos(yaw)
+     - Vận tốc thực của hộp được tính từ đạo hàm của (x_w, y_w) thay vì khung camera,
+       triệt tiêu hoàn toàn hiện tượng khóa nhầm hộp tĩnh khi chính robot đang chạy.
 
 --------------------------------------------------------------------------------
-7. THUẬT TOÁN ĐIỀU KHIỂN DỰ BÁO ĐA HƯỚNG MPPI (MPPI CONTROLLER - OMNI)
+7. QUY HOẠCH CỤC BỘ ROLLING-GRID INFLATED A* & 3-DOF HOLONOMIC DWB (BOX-SDF)
 --------------------------------------------------------------------------------
-Được cấu hình trong nav2_params.yaml, Model Predictive Path Integral (MPPI) là
-thuật toán điều khiển tối ưu ngẫu nhiên hiện đại chạy ở tần số 20 Hz (50ms/chu kỳ):
-
-1. Lấy mẫu Ngẫu nhiên Song song (Rollout Sampling):
-   Ở mỗi chu kỳ, từ chuỗi lệnh điều khiển trước đó, MPPI sinh ra K = 2000 chuỗi
-   vận tốc thử nghiệm (vx, vy, wz) trên chân trời dự báo T = 56 bước thời gian
-   (dt = 0.05s -> nhìn trước 2.8 giây) bằng cách cộng nhiễu Gaussian.
-
-2. Mô phỏng Động học Đa hướng (motion_model: "Omni"):
-   Phóng chiếu đồng thời cả 2000 quỹ đạo đa hướng trong không gian (x, y, yaw).
-
-3. Chấm điểm Đa mục tiêu (8 hàm Critics):
-   Mỗi quỹ đạo thử nghiệm thứ k được tính tổng chi phí phạt S_k từ 8 tiêu chí:
-   - CostCritic (consider_footprint: true): Phạt nặng nếu khung xe 0.36x0.36m
-     tiến gần vật cản.
-   - PathAlignCritic & PathFollowCritic: Bám sát quỹ đạo toàn cục /plan.
-   - GoalCritic & GoalAngleCritic: Đưa xe về đúng vị trí và góc hướng tại đích.
-   - PathAngleCritic (mode: 2): Cho phép xe giữ nguyên hướng mũi xe để trượt
-     ngang (strafing) qua hành lang hẹp thay vì bắt buộc phải xoay đầu xe.
-   - TwirlingCritic (weight: 10.0): Chống hiện tượng xe tự xoay tròn vô ích khi
-     đang di chuyển đa hướng.
-   - ConstraintCritic: Giữ vận tốc và gia tốc trong ngưỡng vật lý cho phép.
-
-4. Tổng hợp Lệnh Điều khiển Tối ưu bằng Trọng số Softmax:
-   Lệnh vận tốc xuất ra là tổ hợp lồi có trọng số mũ của cả 2000 quỹ đạo (với
-   nhiệt độ lambda = 0.3):
-
-     w_k = exp( -(S_k - S_min) / lambda )
-     u*  = Sum( w_k * u_k ) / Sum( w_k )
-
-
---------------------------------------------------------------------------------
-8. LÀM MƯỢT VẬN TỐC (VELOCITY SMOOTHER) & GIÁM SÁT VA CHẠM (COLLISION MONITOR)
---------------------------------------------------------------------------------
-1. Velocity Smoother (20 Hz):
-   Giới hạn gia tốc trên cả 3 bậc tự do:
-   - Vận tốc tối đa:  vx in [-0.5, 0.5] m/s, vy in [-0.5, 0.5] m/s, wz in [-1.0, 1.0] rad/s
-   - Gia tốc tối đa:  [ 0.6,  0.6,  1.0] (m/s^2, rad/s^2)
-   - Giảm tốc tối đa: [-0.8, -0.8, -1.2] (m/s^2, rad/s^2)
-   Giúp xe tăng/giảm tốc êm ái, chống trượt bánh và bảo vệ hộp số động cơ.
-
-2. Collision Monitor (Chế độ FootprintApproach):
-   Phóng chiếu khung bao 0.36m x 0.36m của xe về phía trước 1.2 giây theo vector
-   vận tốc thực tế và kiểm tra trực tiếp với tia quét /scan từ LiDAR LD14. Nếu
-   có vật cản cắt ngang trong khoảng 1.2 giây tới, hệ thống tự động hạ vận tốc
-   về 0 để tránh va chạm tức thời.
+Được cài đặt trong astra_object_follower.py (chu kỳ 20 Hz):
+  1. Bộ nhớ mục tiêu Odom xuyên che khuất (18 giây):
+     Khi hộp khuất sau vật cản trong thời gian dt_unseen, vị trí hộp trong hệ odom
+     được ngoại suy với suy giảm vận tốc mũ (tau = 0.70 s):
+       P_pred = P_world + V_world * tau * (1 - exp(-dt_unseen / tau))
+  2. Quy hoạch Rolling-Grid Inflated A* (lưới trượt -1.6m..+3.6m x +-2.6m, ô 5cm):
+     - Thổi phồng cứng r_hard = 0.23 m, vành phạt mềm bậc hai r_soft = 0.46 m,
+       xóa điểm LiDAR thuộc chính hộp mục tiêu trong bán kính 0.19 m.
+     - Chọn điểm dừng Standoff tối ưu quanh hộp đảm bảo tia nhìn camera thông suốt
+       (raw_sightline_clear), tìm đường A* 8 hướng chống cắt góc và làm trơn quỹ
+       đạo bằng thuật toán kéo căng dây (Line-of-Sight String Pulling).
+  3. Bộ điều khiển 3-DOF Holonomic DWB với Trường Khoảng cách Có dấu Khung chữ nhật:
+     - Lấy mẫu cửa sổ động [vx, vy, wz] quanh vận tốc hiện tại (9 x 7 x 5 mẫu),
+       loại bỏ tổ hợp vượt trần bánh xe |vx| + |vy| + 0.275*|wz| > 0.24 m/s.
+     - Phóng chiếu quỹ đạo RK2 trong T = 1.40 s (14 bước), biến đổi đám mây vật cản
+       (đã lọc bỏ hộp mục tiêu) vào khung thân xe xoay tại từng bước và tính khoảng
+       cách có dấu chính xác (Exact Oriented Box SDF) tới khung bao [-0.195, +0.195] m:
+         e_x = max(x_rear - rx_o, 0, rx_o - x_front)
+         e_y = max(y_right - ry_o, 0, ry_o - y_left)
+         SDF = hypot(e_x, e_y)   (khi ở ngoài khung bao)
+     - Tối ưu hóa hàm chi phí đa mục tiêu:
+         J = 24.0*d_goal + w_path*d_path + 16.0*pen_obs^2 + 9.0*|e_gaze|
+             + 0.40*|wz| + 1.5*||u - u_prev||^2
+       kết hợp khiên cản khẩn cấp 4 phía từ LiDAR (tự động lách ngang khi bị chặn mũi).
 
 
 ================================================================================
-IV. BẢNG ÁNH XẠ THUẬT TOÁN VÀ FILE CẤU HÌNH TRONG WORKSPACE
+IV. BẢNG ÁNH XẠ THUẬT TOÁN VÀ FILE MÃ NGUỒN TRONG WORKSPACE
 ================================================================================
 
-1. Mô hình cơ khí & Ma sát dị hướng fdir1:
-   -> src/mecanum_description/urdf/robot_core.xacro
-
-2. Giao diện phần cứng ros2_control:
-   -> src/mecanum_description/urdf/ros2_control.xacro
-
-3. Động học Thuận/Nghịch Mecanum & RateLimiter:
-   -> src/mecanum_description/config/controllers.yaml
-
-4. Mô phỏng cảm biến LiDAR LDobot LD14 (6 Hz, 8.0m):
-   -> src/mecanum_description/urdf/lidar.xacro
-
-5. Mô phỏng cảm biến IMU 6 trục MPU6050 (100 Hz):
-   -> src/mecanum_description/urdf/imu.xacro
-
-6. Hợp nhất cảm biến Extended Kalman Filter (EKF):
-   -> src/mecanum_description/config/ekf.yaml
-
-7. Thuật toán Pose-Graph SLAM & Ceres Solver:
-   -> src/mecanum_description/config/slam_params.yaml
-   -> src/mecanum_description/launch/slam.launch.py
-
-8. Thuật toán AMCL Omni, Costmap 2D, A*, MPPI Omni, Velocity Smoother:
-   -> src/mecanum_description/config/nav2_params.yaml
-   -> src/mecanum_description/launch/navigation.launch.py
-
-9. Firmware Điều khiển PID 4 bánh Mecanum & Đọc Cảm biến trên ESP32:
-   -> esp32_mecanum_firmware/platformio.ini
-   -> esp32_mecanum_firmware/src/main.cpp
-
-10. Cầu nối Phần cứng ROS 2, Khử trôi ZUPT & Tự động nhận diện USB trên Pi 5:
-   -> src/mecanum_description/scripts/esp32_bridge.py
-   -> src/mecanum_description/launch/real_robot.launch.py
+  1. Mô hình cơ khí 2 tầng, cột sau 30cm, Astra Pro 0° & Ma sát dị hướng fdir1:
+     -> src/mecanum_description/urdf/robot_core.xacro
+  2. Giao diện phần cứng ros2_control & Động học Mecanum Gazebo:
+     -> src/mecanum_description/urdf/ros2_control.xacro
+     -> src/mecanum_description/config/controllers.yaml
+  3. Mô phỏng & Lọc nhiễu cảm biến LiDAR LDobot LD14 + IMU MPU6050:
+     -> src/mecanum_description/urdf/lidar.xacro
+     -> src/mecanum_description/urdf/imu.xacro
+     -> src/mecanum_description/scripts/lidar_scan_filter.py
+  4. Hợp nhất cảm biến Extended Kalman Filter (EKF):
+     -> src/mecanum_description/config/ekf.yaml
+  5. Thuật toán Pose-Graph SLAM, AMCL Omni, MPPI Omni & Nav2 DWB:
+     -> src/mecanum_description/config/slam_params.yaml
+     -> src/mecanum_description/config/nav2_params.yaml
+     -> src/mecanum_description/config/nav2_params_dwb.yaml
+  6. Firmware ESP32 (PCNT Full-Quad, Ramp đồng bộ 4 bánh, 4x PID 40Hz, Watchdog):
+     -> esp32_mecanum_firmware/src/main.cpp
+  7. Cầu nối Serial không reset MCU, Odometry góc vi phân RK2 & Khử trôi ZUPT:
+     -> src/mecanum_description/scripts/esp32_bridge.py
+  8. Thu thập ảnh, Gán nhãn, Huấn luyện chống rò rỉ dữ liệu & Nhận diện YOLO11n 3D:
+     -> src/mecanum_description/scripts/astra_dataset_collector.py
+     -> src/mecanum_description/scripts/local_yolo_labeler.py
+     -> src/mecanum_description/scripts/train_custom_yolo.py
+     -> src/mecanum_description/scripts/astra_yolo_object_tracker.py
+  9. Quy hoạch Inflated A* + 3-DOF Holonomic DWB + Bộ nhớ Odom 18s:
+     -> src/mecanum_description/scripts/astra_object_follower.py
+ 10. Truyền luồng RGB-D nén qua Wi-Fi & Tự động cấu hình FastDDS Unicast 26 cổng:
+     -> src/mecanum_description/scripts/pi5_astra_rgbd_streamer.py
+     -> src/mecanum_description/launch/_fastdds_unicast.py
+ 11. Bộ 33 bài kiểm thử tự động (Unit + Closed-Loop ROS 2 Integration + PTY):
+     -> src/mecanum_description/test/test_mecanum_algorithms.py
+     -> src/mecanum_description/test/test_ros2_integration_scenarios.py
 
 
 ================================================================================
-V. GIAI ĐOẠN TRIỂN KHAI THỰC TẾ TRÊN PHẦN CỨNG (SIM-TO-REAL DEPLOYMENT)
+V. TRIỂN KHAI PHẦN CỨNG THỰC TẾ (SIM-TO-REAL DEPLOYMENT)
 ================================================================================
 
-1. KẾT CẤU CƠ KHÍ KHUNG XE 2 TẦNG THỰC TẾ:
-   - Tầng 1 (Đế dưới): 30 x 24 x 2 cm, khoảng cách từ tâm trục bánh xe lên mép
-     dưới Tầng 1 là 3.0 cm (chừa khoảng trống mũi Tầng 1 rộng 10 x 24 cm để mở
-     rộng lắp đặt tay máy robot).
-   - Tầng 2 (Đế trên): 20 x 24 x 1 cm, nâng cao +8.0 cm so với Tầng 1 và đặt sát
-     về phía đuôi xe trên 4 trụ chống, bố trí LiDAR LDobot LD14 trên mặt Tầng 2
-     (xoay góc yaw = pi rad khớp hướng lắp đặt thực tế) và MPU6050 ở mặt Tầng 1.
+  1. VÒNG KÍN PID 4 BÁNH & RAMP ĐỒNG BỘ TỶ LỆ TRÊN ESP32 (40 Hz):
+     - Đếm xung phần cứng PCNT chế độ Full-Quadrature cho động cơ JGB37-520
+       (tỷ số truyền 1:30, 11 PPR -> 1320 xung/vòng bánh).
+     - Khóa cứng toàn bộ kênh PWM về 0 ngay đầu hàm setup() để triệt tiêu xung nhiễu
+       trên các chân strapping lúc cấp nguồn, kiểm tra isfinite() cho gói lệnh UART.
+     - Ramp gia tốc đồng bộ theo tỷ lệ trên cả 4 bánh (MAX_WHEEL_ACCEL = 0.85 m/s^2,
+       MAX_WHEEL_DECEL = 1.25 m/s^2) bảo toàn tuyệt đối hướng chuyển động đa hướng.
+     - 4 bộ PID độc lập (Kp = 220, Ki = 850, Kd = 8) có chống bão hòa tích phân,
+       băm xung 20 kHz qua 4 mạch cầu H BTS7960 và Watchdog phần cứng 500 ms.
 
-2. THUẬT TOÁN VÒNG KÍN PID VẬN TỐC 4 BÁNH & ĐỌC XUNG PCNT TRÊN ESP32 (40 Hz):
-   - Sử dụng bộ đếm xung phần cứng PCNT ở chế độ Full-Quadrature (4 sườn xung)
-     cho động cơ JGB37-520 (1:30, 11 PPR) đạt độ phân giải 1320 xung/vòng bánh.
-   - Lọc thông thấp bậc 1 cho vận tốc đo từ Encoder:
-       v_filtered(k) = 0.7 * v_raw(k) + 0.3 * v_filtered(k-1)
-   - 4 bộ điều khiển PID rời rạc độc lập (Kp = 220, Ki = 850, Kd = 8) có chống
-     bão hòa tích phân (Anti-windup) và xóa tích phân khi đảo chiều, băm xung
-     kép RPWM/LPWM tần số siêu âm 20 kHz qua 4 mạch cầu H BTS7960.
-   - Tích hợp cơ chế Watchdog phần cứng 500 ms tự động ngắt PWM nếu mất kết nối.
-
-3. THUẬT TOÁN KHỬ TRÔI CON QUAY HỒI CHUYỂN ZUPT (ZERO-VELOCITY UPDATE):
-   - Khắc phục triệt để hiện tượng trôi điểm 0 (Gyro Bias Drift) của cảm biến
-     MEMS MPU6050 do rung động lúc khởi động hoặc thay đổi nhiệt độ:
-     + Khi cả 4 Encoder báo vận tốc bằng 0 (|vx| < 0.002, |vy| < 0.002,
-       |wz| < 0.005) và không có lệnh /cmd_vel, hệ thống cập nhật liên tục ước
-       lượng độ trôi b_gz = 0.95 * b_gz + 0.05 * gz_raw và khóa vận tốc góc đầu
-       ra gz_clean = 0.0 rad/s.
-     + Khi xe chuyển động, vận tốc góc thực được khử sạch độ trôi:
-       gz_clean = gz_raw - b_gz, sau đó tích phân lên góc hướng gửi vào bộ lọc EKF.
-
-4. TRUYỀN THÔNG ROS 2 PHÂN TÁN QUA WI-FI & TỰ ĐỘNG NHẬN DIỆN CỔNG USB:
-   - Raspberry Pi 5 đảm nhận đọc phần cứng thời gian thực (LD14 6 Hz, ESP32
-     Bridge 40 Hz, Robot State Publisher, EKF 50 Hz) và truyền thông Unicast DDS
-     (ROS_STATIC_PEERS) độ trễ thấp sang trạm điều khiển Laptop chạy SLAM
-     Toolbox và Nav2 MPPI Omni, giúp xe vận hành tự hành ổn định ngoài thực tế.
+  2. PHÂN TÁN TÍNH TOÁN RASPBERRY PI 5 <-> TRẠM LAPTOP / MÁY ẢO QUA WI-FI:
+     - Raspberry Pi 5 đảm nhận đọc phần cứng thời gian thực (real_robot.launch.py:
+       tự động nhận diện cổng USB LD14/ESP32, lọc quét, chạy EKF 50 Hz) và nén luồng
+       ảnh RGB JPEG + Depth 16-bit PNG không mất dữ liệu (pi5_astra_stream.launch.py).
+     - Trạm điều khiển (Laptop hoặc Máy ảo VirtualBox ở chế độ Bridged Adapter) tự
+       động dò IP của Pi 5, mở kênh 26-port FastDDS Unicast (interfaceWhiteList loại
+       trừ dải NAT 10.0.2.x) và thực thi suy luận YOLO11n + điều khiển 3-DOF DWB.
 ================================================================================

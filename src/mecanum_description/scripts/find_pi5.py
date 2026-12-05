@@ -2,13 +2,14 @@
 """Auto-discover Raspberry Pi 5 IP address on any Wi-Fi or Hotspot subnet (VirtualBox-safe)."""
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 import re
 import socket
 import subprocess
 import sys
 
 
-PI5_MAC = '2c:cf:67:bb:d6:5a'
+PI5_MAC = os.environ.get('PI5_MAC', '2c:cf:67:bb:d6:5a')
 
 
 def tcp_port_open(ip: str, port: int = 22, timeout: float = 0.85) -> bool:

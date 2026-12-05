@@ -94,7 +94,7 @@ controller_server:
       max_vel_x: 0.20
       min_vel_y: -0.14
       max_vel_y: 0.14
-      max_vel_theta: 0.16
+      max_vel_theta: 0.35
       min_speed_xy: 0.02
       max_speed_xy: 0.22
       min_speed_theta: 0.03
@@ -258,9 +258,9 @@ behavior_server:
     robot_base_frame: base_link
     transform_tolerance: 0.50
     simulate_ahead_time: 1.0
-    max_rotational_vel: 0.16
-    min_rotational_vel: 0.06
-    rotational_acc_lim: 0.20
+    max_rotational_vel: 0.35
+    min_rotational_vel: 0.08
+    rotational_acc_lim: 0.50
 
 waypoint_follower:
   ros__parameters:
@@ -279,10 +279,10 @@ velocity_smoother:
     stamp_smoothed_velocity_with_smoothing_time: False
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.20, 0.14, 0.16]
-    min_velocity: [-0.11, -0.14, -0.16]
-    max_accel: [0.30, 0.24, 0.22]
-    max_decel: [-0.45, -0.40, -0.35]
+    max_velocity: [0.20, 0.14, 0.35]
+    min_velocity: [-0.11, -0.14, -0.35]
+    max_accel: [0.30, 0.24, 0.50]
+    max_decel: [-0.45, -0.40, -0.60]
     odom_topic: "/odom"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

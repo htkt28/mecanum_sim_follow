@@ -82,10 +82,15 @@ class Pi5AstraRgbdStreamer(Node):
         )
 
         self.cap = None
+        self.v4l2_w = 640
+        self.v4l2_h = 480
+        self.info_pub = None
         if self.mode == 'v4l2_rgb':
             dev = int(self.get_parameter('video_device').value)
             w = int(self.get_parameter('width').value)
             h = int(self.get_parameter('height').value)
+            self.v4l2_w = w
+            self.v4l2_h = h
             self.info_pub = self.create_publisher(
                 CameraInfo, '/camera/depth/camera_info', qos_profile_sensor_data
             )
@@ -170,6 +175,19 @@ class Pi5AstraRgbdStreamer(Node):
         out.format = 'jpeg'
         out.data = buf.tobytes()
         self.color_comp_pub.publish(out)
+        if self.info_pub is not None:
+            sx = float(self.v4l2_w) / 640.0
+            sy = float(self.v4l2_h) / 480.0
+            cinfo = CameraInfo()
+            cinfo.header = out.header
+            cinfo.width = self.v4l2_w
+            cinfo.height = self.v4l2_h
+            cinfo.k = [
+                570.34 * sx, 0.0, 319.5 * sx,
+                0.0, 570.34 * sy, 239.5 * sy,
+                0.0, 0.0, 1.0,
+            ]
+            self.info_pub.publish(cinfo)
 
 
 def main(args=None) -> None:

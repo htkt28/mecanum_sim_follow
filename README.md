@@ -44,9 +44,9 @@ sudo apt install -y \
   ros-jazzy-slam-toolbox \
   ros-jazzy-navigation2 \
   ros-jazzy-nav2-bringup \
-  python3-opencv python3-numpy python3-yaml python3-pytest
+  python3-opencv python3-numpy python3-yaml python3-pytest python3-pip
 
-pip3 install --break-system-packages onnxruntime
+pip3 install --user --break-system-packages onnxruntime
 
 # 2. Clone kho mã nguồn & biên dịch gói chính mecanum_description
 git clone https://github.com/htkt28/mecanum_sim_follow.git ~/mecanum_sim_follow
@@ -96,14 +96,30 @@ ros2 launch mecanum_description display.launch.py
   source ~/mecanum_sim_follow/install/setup.bash
   ros2 launch mecanum_description gazebo.launch.py
   ```
-* **Terminal 2 — Chạy SLAM + Tự hành đa hướng Nav2 trên RViz2:**
+* **Terminal 2 — Chạy SLAM + Tự hành đa hướng Nav2 DWB Omni (mặc định `nav2_params_dwb.yaml`) trên RViz2:**
   ```bash
   source /opt/ros/jazzy/setup.bash
   source ~/mecanum_sim_follow/install/setup.bash
   ros2 launch mecanum_description navigation.launch.py use_sim_time:=true slam:=true
   ```
 
-### C. Test nhanh AI Nhận diện Hộp Màu ngay bằng Webcam Laptop (không cần phần cứng Robot)
+### C. Chạy AI Nhận diện & Bám 4 Hộp Màu ngay trong Mô phỏng Gazebo Harmonic (Không cần phần cứng)
+* **Terminal 1 — Mở Gazebo Harmonic (4 khối hộp màu đặt sẵn trước mũi xe + RGB-D + LiDAR + EKF):**
+  ```bash
+  source /opt/ros/jazzy/setup.bash
+  source ~/mecanum_sim_follow/install/setup.bash
+  ros2 launch mecanum_description gazebo.launch.py
+  # (Mẹo trên máy ảo VirtualBox: thêm headless:=true để tắt cửa sổ 3D Gazebo giúp tăng gấp đôi FPS!)
+  ```
+* **Terminal 2 — Chạy AI YOLO11n + 3-DOF Holonomic DWB bám hộp màu trực tiếp trên Gazebo:**
+  ```bash
+  source /opt/ros/jazzy/setup.bash
+  source ~/mecanum_sim_follow/install/setup.bash
+  ros2 launch mecanum_description custom_object_follower.launch.py \
+    camera_mode:=gazebo use_sim_time:=true enable_follower:=true controller_mode:=dwb
+  ```
+
+### D. Test nhanh AI Nhận diện Hộp Màu bằng Webcam Laptop (không cần phần cứng Robot)
 ```bash
 source /opt/ros/jazzy/setup.bash
 source ~/mecanum_sim_follow/install/setup.bash
@@ -111,7 +127,7 @@ ros2 launch mecanum_description custom_object_follower.launch.py \
   camera_mode:=webcam enable_follower:=false
 ```
 
-### D. Chạy Robot Thực Tế (`Raspberry Pi 5` + `Laptop` cùng mạng Wi-Fi / Hotspot)
+### E. Chạy Robot Thực Tế (`Raspberry Pi 5` + `Laptop` cùng mạng Wi-Fi / Hotspot)
 Đặt chung `export ROS_DOMAIN_ID=10` trên cả Pi 5 và Laptop (hệ thống tự động dò IP và mở kênh Unicast FastDDS 26 cổng):
 
 * **Trên Raspberry Pi 5 (Terminal 1 — Phần cứng ESP32 + EKF + LiDAR LD14):**
@@ -140,7 +156,7 @@ ros2 launch mecanum_description custom_object_follower.launch.py \
 
 ---
 
-## 🧪 3. Chạy Bộ Kiểm Thử Tự Động (`29/29` Unit & ROS 2 Integration Tests)
+## 🧪 3. Chạy Bộ Kiểm Thử Tự Động (`33/33` Unit & ROS 2 Integration Tests)
 ```bash
 cd ~/mecanum_sim_follow
 source /opt/ros/jazzy/setup.bash

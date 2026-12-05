@@ -14,7 +14,7 @@
     <light type="directional" name="sun">
       <cast_shadows>true</cast_shadows>
       <pose>0 0 10 0 0 0</pose>
-      <diffuse>0.85 0.85 0.85 1</diffuse>
+      <diffuse>0.90 0.90 0.90 1</diffuse>
       <specular>0.2 0.2 0.2 1</specular>
       <attenuation>
         <range>1000</range>
@@ -22,7 +22,7 @@
         <linear>0.01</linear>
         <quadratic>0.001</quadratic>
       </attenuation>
-      <direction>-0.5 0.1 -0.9</direction>
+      <direction>0.45 -0.15 -0.88</direction>
     </light>
 
     <!-- Mặt sàn phẳng -->
@@ -157,6 +157,100 @@
         <visual name="vis">
           <geometry><box><size>0.8 0.8 0.7</size></box></geometry>
           <material><ambient>0.6 0.3 0.5 1</ambient><diffuse>0.6 0.3 0.5 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- 4 Khối hộp mục tiêu 4 màu (12x12x12 cm) đặt trên bục mảnh xám trung tính (cao 40 cm)
+         khớp tầm nhìn ngang 0° của Camera Astra Pro trên cột sau (z = 51.1 cm) để kiểm thử AI + 3-DOF DWB -->
+    <model name="colored_target_boxes">
+      <static>true</static>
+
+      <!-- 1. Hộp Đỏ (hop_do) - gần nhất phía trước để AutoBox bắt mặc định hoặc Click chọn -->
+      <link name="pedestal_red">
+        <pose>1.05 0.13 0.20 0 0 0</pose>
+        <collision name="col"><geometry><box><size>0.08 0.08 0.40</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>0.08 0.08 0.40</size></box></geometry>
+          <material><ambient>0.38 0.40 0.42 1</ambient><diffuse>0.38 0.40 0.42 1</diffuse></material>
+        </visual>
+      </link>
+      <link name="box_hop_do">
+        <pose>1.05 0.13 0.46 0 0 0</pose>
+        <collision name="col"><geometry><box><size>0.12 0.12 0.12</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>0.12 0.12 0.12</size></box></geometry>
+          <material>
+            <ambient>0.92 0.06 0.06 1</ambient>
+            <diffuse>0.96 0.06 0.06 1</diffuse>
+            <specular>0.15 0.15 0.15 1</specular>
+          </material>
+        </visual>
+      </link>
+
+      <!-- 2. Hộp Vàng (hop_vang) - chếch trái -->
+      <link name="pedestal_yellow">
+        <pose>1.18 0.40 0.20 0 0 0</pose>
+        <collision name="col"><geometry><box><size>0.08 0.08 0.40</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>0.08 0.08 0.40</size></box></geometry>
+          <material><ambient>0.38 0.40 0.42 1</ambient><diffuse>0.38 0.40 0.42 1</diffuse></material>
+        </visual>
+      </link>
+      <link name="box_hop_vang">
+        <pose>1.18 0.40 0.46 0 0 0</pose>
+        <collision name="col"><geometry><box><size>0.12 0.12 0.12</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>0.12 0.12 0.12</size></box></geometry>
+          <material>
+            <ambient>0.95 0.84 0.04 1</ambient>
+            <diffuse>0.98 0.88 0.04 1</diffuse>
+            <specular>0.15 0.15 0.15 1</specular>
+          </material>
+        </visual>
+      </link>
+
+      <!-- 3. Hộp Xanh Lá (hop_xanh_la) - chếch phải nhẹ -->
+      <link name="pedestal_green">
+        <pose>1.14 -0.14 0.20 0 0 0</pose>
+        <collision name="col"><geometry><box><size>0.08 0.08 0.40</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>0.08 0.08 0.40</size></box></geometry>
+          <material><ambient>0.38 0.40 0.42 1</ambient><diffuse>0.38 0.40 0.42 1</diffuse></material>
+        </visual>
+      </link>
+      <link name="box_hop_xanh_la">
+        <pose>1.14 -0.14 0.46 0 0 0</pose>
+        <collision name="col"><geometry><box><size>0.12 0.12 0.12</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>0.12 0.12 0.12</size></box></geometry>
+          <material>
+            <ambient>0.06 0.82 0.10 1</ambient>
+            <diffuse>0.06 0.88 0.10 1</diffuse>
+            <specular>0.15 0.15 0.15 1</specular>
+          </material>
+        </visual>
+      </link>
+
+      <!-- 4. Hộp Xanh Biển (hop_xanh_bien) - chếch phải ngoài -->
+      <link name="pedestal_blue">
+        <pose>1.20 -0.42 0.20 0 0 0</pose>
+        <collision name="col"><geometry><box><size>0.08 0.08 0.40</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>0.08 0.08 0.40</size></box></geometry>
+          <material><ambient>0.38 0.40 0.42 1</ambient><diffuse>0.38 0.40 0.42 1</diffuse></material>
+        </visual>
+      </link>
+      <link name="box_hop_xanh_bien">
+        <pose>1.20 -0.42 0.46 0 0 0</pose>
+        <collision name="col"><geometry><box><size>0.12 0.12 0.12</size></box></geometry></collision>
+        <visual name="vis">
+          <geometry><box><size>0.12 0.12 0.12</size></box></geometry>
+          <material>
+            <ambient>0.03 0.18 0.95 1</ambient>
+            <diffuse>0.03 0.22 0.98 1</diffuse>
+            <specular>0.15 0.15 0.15 1</specular>
+          </material>
         </visual>
       </link>
     </model>

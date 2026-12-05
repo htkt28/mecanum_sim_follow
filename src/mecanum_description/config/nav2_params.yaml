@@ -190,8 +190,8 @@ local_costmap:
       height: 3
       # Độ phân giải mịn 2.5cm/ô giữ vững chân bàn mảnh (3-4cm) không bị tia bên cạnh xóa mất
       resolution: 0.025
-      # Bao chữ nhật gọn chuẩn bảo vệ khung 2 tầng 30x24cm và 4 bánh xe Mecanum
-      footprint: "[[0.18, 0.18], [0.18, -0.18], [-0.18, -0.18], [-0.18, 0.18]]"
+      # Bao chữ nhật bảo vệ khung 2 tầng 30x24cm, 4 bánh xe và cột camera sau (-0.17m)
+      footprint: "[[0.18, 0.18], [0.18, -0.18], [-0.19, -0.18], [-0.19, 0.18]]"
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
@@ -225,7 +225,7 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_link
-      footprint: "[[0.18, 0.18], [0.18, -0.18], [-0.18, -0.18], [-0.18, 0.18]]"
+      footprint: "[[0.18, 0.18], [0.18, -0.18], [-0.19, -0.18], [-0.19, 0.18]]"
       resolution: 0.03
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]

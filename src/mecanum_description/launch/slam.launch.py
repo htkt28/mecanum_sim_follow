@@ -12,7 +12,10 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _fastdds_unicast import setup_virtualbox_gui_env  # noqa: E402, I100
+from _fastdds_unicast import (  # noqa: E402, I100
+    setup_fastdds_wifi_unicast,
+    setup_virtualbox_gui_env,
+)
 
 
 def generate_launch_description():
@@ -24,6 +27,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration('use_sim_time')
     slam_params_file = LaunchConfiguration('slam_params_file')
     use_rviz = LaunchConfiguration('rviz')
+    pi_ip = LaunchConfiguration('pi_ip')
 
     declare_use_sim_time_cmd = DeclareLaunchArgument(
         'use_sim_time',
@@ -40,6 +44,18 @@ def generate_launch_description():
         default_value='true',
         description='Launch RViz2 configured for SLAM and Navigation',
     )
+    declare_pi_ip_cmd = DeclareLaunchArgument(
+        'pi_ip',
+        default_value='auto',
+        description="Optional Raspberry Pi 5 IP (or 'auto') when use_sim_time:=false",
+    )
+
+    def _setup_env(context, *_a, **_k):
+        actions = list(setup_virtualbox_gui_env())
+        is_sim = use_sim_time.perform(context).strip().lower() in ('true', '1', 'yes')
+        if not is_sim:
+            actions.extend(setup_fastdds_wifi_unicast(explicit_peer_ip=pi_ip.perform(context)))
+        return actions
 
     slam_toolbox_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([
@@ -68,7 +84,8 @@ def generate_launch_description():
         declare_use_sim_time_cmd,
         declare_slam_params_cmd,
         declare_rviz_cmd,
-        OpaqueFunction(function=lambda _ctx, *_a, **_k: setup_virtualbox_gui_env()),
+        declare_pi_ip_cmd,
+        OpaqueFunction(function=_setup_env),
         slam_toolbox_launch,
         node_rviz,
     ])

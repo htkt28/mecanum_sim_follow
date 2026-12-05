@@ -244,7 +244,35 @@
                 <box size="${cam_depth_x} ${cam_width_y} ${cam_height_z}"/>
             </geometry>
         </collision>
+        <xacro:inertial_box mass="0.18" x="${cam_depth_x}" y="${cam_width_y}" z="${cam_height_z}">
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+        </xacro:inertial_box>
     </link>
+
+    <!-- Cảm biến Camera RGB-D Orbbec Astra Pro (640x480, FOV ~58.6°, fx=570.34) trong Gazebo Harmonic -->
+    <gazebo reference="camera_link">
+        <sensor name="astra_rgbd" type="rgbd_camera">
+            <pose>${cam_opt_local_x} ${cam_opt_local_y} 0 0 0 0</pose>
+            <always_on>true</always_on>
+            <visualize>false</visualize>
+            <update_rate>6</update_rate>
+            <topic>/rgbd_camera</topic>
+            <gz_frame_id>camera_color_optical_frame</gz_frame_id>
+            <camera>
+                <horizontal_fov>1.0226</horizontal_fov>
+                <image>
+                    <width>640</width>
+                    <height>480</height>
+                    <format>R8G8B8</format>
+                </image>
+                <clip>
+                    <near>0.15</near>
+                    <far>8.0</far>
+                </clip>
+                <optical_frame_id>camera_color_optical_frame</optical_frame_id>
+            </camera>
+        </sensor>
+    </gazebo>
 
     <joint name="camera_optical_joint" type="fixed">
         <parent link="camera_link"/>

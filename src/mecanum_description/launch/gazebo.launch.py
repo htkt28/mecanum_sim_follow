@@ -14,7 +14,7 @@ from launch.actions import (
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import Command, LaunchConfiguration
+from launch.substitutions import Command, LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -33,6 +33,7 @@ def generate_launch_description():
 
     world = LaunchConfiguration('world')
     use_rviz = LaunchConfiguration('rviz')
+    headless = LaunchConfiguration('headless')
     spawn_x = LaunchConfiguration('x')
     spawn_y = LaunchConfiguration('y')
     spawn_z = LaunchConfiguration('z')
@@ -47,6 +48,11 @@ def generate_launch_description():
         'rviz',
         default_value='false',
         description='Launch RViz2 alongside Gazebo (set false when using slam/navigation launch)',
+    )
+    declare_headless_cmd = DeclareLaunchArgument(
+        'headless',
+        default_value='false',
+        description='Run Gazebo server-only (-s -r) for higher FPS on VirtualBox',
     )
     declare_x_cmd = DeclareLaunchArgument('x', default_value='0.0', description='Spawn X pose')
     declare_y_cmd = DeclareLaunchArgument('y', default_value='0.0', description='Spawn Y pose')
@@ -67,11 +73,14 @@ def generate_launch_description():
         parameters=[{'robot_description': robot_description_config, 'use_sim_time': True}],
     )
 
+    gz_flags = PythonExpression([
+        "' -s -r' if '", headless, "'.lower() in ('true', '1', 'yes') else ' -r'"
+    ])
     gazebo = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([
             os.path.join(get_package_share_directory('ros_gz_sim'), 'launch', 'gz_sim.launch.py')
         ]),
-        launch_arguments={'gz_args': [world, ' -r']}.items(),
+        launch_arguments={'gz_args': [world, gz_flags]}.items(),
     )
 
     spawn_entity = Node(
@@ -93,6 +102,19 @@ def generate_launch_description():
         executable='parameter_bridge',
         parameters=[{'config_file': bridge_params, 'use_sim_time': True}],
         output='screen',
+    )
+
+    # Lọc phản xạ cột camera sau đuôi xe (+-12°, r <= 0.24m) & gia cố chân bàn giống hệt robot thật
+    node_scan_filter = Node(
+        package='mecanum_description',
+        executable='lidar_scan_filter.py',
+        name='lidar_scan_filter',
+        output='screen',
+        parameters=[{
+            'input_topic': '/scan_raw',
+            'output_topic': '/scan',
+            'use_sim_time': True,
+        }],
     )
 
     # Chuyển đổi /cmd_vel (Twist) chuẩn từ Teleop / Nav2 sang TwistStamped cho bộ điều khiển
@@ -174,6 +196,7 @@ def generate_launch_description():
     return LaunchDescription([
         declare_world_cmd,
         declare_rviz_cmd,
+        declare_headless_cmd,
         declare_x_cmd,
         declare_y_cmd,
         declare_z_cmd,
@@ -183,6 +206,7 @@ def generate_launch_description():
         node_robot_state_publisher,
         spawn_entity,
         ros_gz_bridge,
+        node_scan_filter,
         node_twist_stamper,
         node_ekf,
         delayed_joint_broadcaster,

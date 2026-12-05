@@ -1,9 +1,80 @@
 #include <Arduino.h>
-#include <ESP32Encoder.h>
 #include <Wire.h>
 #include <MPU6050_light.h>
+#include <driver/gpio.h>
+#if __has_include(<driver/pulse_cnt.h>)
+  #define USE_NEW_PCNT_API 1
+  #include <driver/pulse_cnt.h>
+#else
+  #define USE_NEW_PCNT_API 0
+  #include <ESP32Encoder.h>
+#endif
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
+
+#if USE_NEW_PCNT_API
+// Trình đọc Encoder Full-Quadrature phần cứng PCNT chuẩn ESP-IDF 5/6 (Arduino-ESP32 3.x/4.x)
+// Giữ nguyên chiều đếm +1/-1 và bộ lọc nhiễu 250 chu kỳ APB (~3.1us) giống hệt ESP32Encoder
+class QuadPcntEncoder {
+ public:
+  void attachFullQuad(int pinA, int pinB) {
+    pcnt_unit_config_t unit_cfg = {};
+    unit_cfg.high_limit = 32766;
+    unit_cfg.low_limit = -32766;
+    unit_cfg.flags.accum_count = 1;
+    if (pcnt_new_unit(&unit_cfg, &unit_) != ESP_OK) return;
+
+    pcnt_glitch_filter_config_t flt_cfg = {};
+    flt_cfg.max_glitch_ns = 3125;
+    pcnt_unit_set_glitch_filter(unit_, &flt_cfg);
+
+    pcnt_chan_config_t ch_a_cfg = {};
+    ch_a_cfg.edge_gpio_num = pinA;
+    ch_a_cfg.level_gpio_num = pinB;
+    pcnt_new_channel(unit_, &ch_a_cfg, &chan_a_);
+
+    pcnt_chan_config_t ch_b_cfg = {};
+    ch_b_cfg.edge_gpio_num = pinB;
+    ch_b_cfg.level_gpio_num = pinA;
+    pcnt_new_channel(unit_, &ch_b_cfg, &chan_b_);
+
+    pcnt_channel_set_edge_action(
+      chan_a_, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE);
+    pcnt_channel_set_level_action(
+      chan_a_, PCNT_CHANNEL_LEVEL_ACTION_INVERSE, PCNT_CHANNEL_LEVEL_ACTION_KEEP);
+
+    pcnt_channel_set_edge_action(
+      chan_b_, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE);
+    pcnt_channel_set_level_action(
+      chan_b_, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE);
+
+    gpio_pullup_en((gpio_num_t)pinA);
+    gpio_pullup_en((gpio_num_t)pinB);
+
+    pcnt_unit_add_watch_point(unit_, 32766);
+    pcnt_unit_add_watch_point(unit_, -32766);
+    pcnt_unit_enable(unit_);
+    pcnt_unit_clear_count(unit_);
+    pcnt_unit_start(unit_);
+  }
+
+  void clearCount() {
+    if (unit_) pcnt_unit_clear_count(unit_);
+  }
+
+  int64_t getCount() {
+    if (!unit_) return 0;
+    int val = 0;
+    pcnt_unit_get_count(unit_, &val);
+    return (int64_t)val;
+  }
+
+ private:
+  pcnt_unit_handle_t unit_ = nullptr;
+  pcnt_channel_handle_t chan_a_ = nullptr;
+  pcnt_channel_handle_t chan_b_ = nullptr;
+};
+#endif
 
 extern "C" void initVariant() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
@@ -41,7 +112,11 @@ const int I2C_SCL_PIN = 27;
 const int PWM_FREQ = 20000;
 const int PWM_RESOLUTION = 8;
 
+#if USE_NEW_PCNT_API
+QuadPcntEncoder encoders[NUM_WHEELS];
+#else
 ESP32Encoder encoders[NUM_WHEELS];
+#endif
 
 const float GEAR_RATIO = 30.0f;
 const float PULSES_PER_REV = 11.0f * 4.0f * GEAR_RATIO; // 1320 xung/vòng bánh
@@ -148,7 +223,8 @@ void applyBodyTwist(float vx, float vy, float wz) {
 void processSerialLine(char *line) {
   if (line[0] == 'V' && line[1] == ',') {
     float vx = 0.0f, vy = 0.0f, wz = 0.0f;
-    if (sscanf(line + 2, "%f,%f,%f", &vx, &vy, &wz) == 3) {
+    if (sscanf(line + 2, "%f,%f,%f", &vx, &vy, &wz) == 3 &&
+        isfinite(vx) && isfinite(vy) && isfinite(wz)) {
       applyBodyTwist(vx, vy, wz);
       last_cmd_time = millis();
       ros_cmd_active = true;
@@ -185,12 +261,12 @@ void setup() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
   btStop();
 
-  Serial.begin(115200);
-
+  // Khóa ngay lập tức toàn bộ chân PWM cầu H về 0 trước khi khởi tạo Serial/I2C
+  // để ngăn xung nhiễu trên các chân strapping (GPIO 2, 5, 15) lúc mới cấp nguồn
+#if !USE_NEW_PCNT_API
   ESP32Encoder::useInternalWeakPullResistors = puType::up;
+#endif
   for (int i = 0; i < NUM_WHEELS; i++) {
-    encoders[i].attachFullQuad(encPinA[i], encPinB[i]);
-    encoders[i].clearCount();
     #if ESP_ARDUINO_VERSION_MAJOR >= 3
       ledcAttach(rpwmPin[i], PWM_FREQ, PWM_RESOLUTION);
       ledcAttach(lpwmPin[i], PWM_FREQ, PWM_RESOLUTION);
@@ -200,8 +276,12 @@ void setup() {
       ledcSetup(i * 2 + 1, PWM_FREQ, PWM_RESOLUTION);
       ledcAttachPin(lpwmPin[i], i * 2 + 1);
     #endif
+    encoders[i].attachFullQuad(encPinA[i], encPinB[i]);
+    encoders[i].clearCount();
   }
   stopRobot();
+
+  Serial.begin(115200);
   delay(1200);
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
@@ -245,6 +325,18 @@ void loop() {
     prev_pid_time = now;
 
     float wheel_pos_rad[NUM_WHEELS];
+    float dv_req[NUM_WHEELS];
+    float max_ratio = 1.0f;
+
+    // Ramp đồng bộ theo tỷ lệ cả 4 bánh để giữ nguyên hướng tịnh tiến/trượt ngang Mecanum
+    for (int i = 0; i < NUM_WHEELS; i++) {
+      dv_req[i] = target_vel[i] - ramped_vel[i];
+      bool is_acc = (fabsf(target_vel[i]) > fabsf(ramped_vel[i])) &&
+                    (target_vel[i] * ramped_vel[i] >= -1e-5f);
+      float max_dv = fmaxf(1e-5f, (is_acc ? MAX_WHEEL_ACCEL : MAX_WHEEL_DECEL) * dt_sec);
+      float ratio = fabsf(dv_req[i]) / max_dv;
+      if (ratio > max_ratio) max_ratio = ratio;
+    }
 
     for (int i = 0; i < NUM_WHEELS; i++) {
       int64_t current_count = encoders[i].getCount();
@@ -254,10 +346,7 @@ void loop() {
       float raw_vel = (((float)delta_count / PULSES_PER_REV) * WHEEL_CIRCUMFERENCE) / dt_sec;
       velocity[i] = 0.7f * raw_vel + 0.3f * velocity[i];
 
-      bool is_acc = (fabsf(target_vel[i]) > fabsf(ramped_vel[i])) &&
-                    (target_vel[i] * ramped_vel[i] >= -1e-5f);
-      float max_dv = (is_acc ? MAX_WHEEL_ACCEL : MAX_WHEEL_DECEL) * dt_sec;
-      ramped_vel[i] += constrain(target_vel[i] - ramped_vel[i], -max_dv, max_dv);
+      ramped_vel[i] += dv_req[i] / max_ratio;
       if (fabsf(target_vel[i]) < 0.001f && fabsf(ramped_vel[i]) < 0.004f) {
         ramped_vel[i] = 0.0f;
       }

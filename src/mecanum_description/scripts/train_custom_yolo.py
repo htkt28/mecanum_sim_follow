@@ -12,8 +12,77 @@ import yaml
 DEFAULT_CLASSES = ['hop_do', 'hop_vang', 'hop_xanh_la', 'hop_xanh_bien']
 
 
-def auto_build_yolo_split(raw_dir: str, split_dir: str, val_ratio: float = 0.15) -> str:
-    """Split raw/images + raw/labels into train/ and val/ and generate data.yaml."""
+def _infer_sample_group(img_name: str, class_names: list[str]) -> str:
+    """Group chronologically named frames by prefix so every color class is stratified."""
+    for cname in class_names:
+        if img_name.startswith(f'{cname}_'):
+            return cname
+    if img_name.startswith('hon_hop_'):
+        return 'hon_hop'
+    return img_name.split('_', 1)[0]
+
+
+def stratified_temporal_split(
+    valid_pairs: list[tuple[str, str]],
+    class_names: list[str],
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.0,
+    block_size: int = 10,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+    """Split pairs by contiguous temporal blocks per class to prevent frame-to-frame leakage."""
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for pair in sorted(valid_pairs, key=lambda kv: kv[0]):
+        grp = _infer_sample_group(pair[0], class_names)
+        groups.setdefault(grp, []).append(pair)
+
+    rng = random.Random(42)
+    train_set: list[tuple[str, str]] = []
+    val_set: list[tuple[str, str]] = []
+    test_set: list[tuple[str, str]] = []
+    bsize = max(1, int(block_size))
+
+    for _grp, items in sorted(groups.items()):
+        n = len(items)
+        if n < bsize * 3:
+            n_test = int(round(n * test_ratio)) if test_ratio > 0.0 and n >= 4 else 0
+            n_val = max(1, int(round(n * val_ratio))) if n >= 2 else 0
+            n_train = max(1, n - n_val - n_test)
+            n_val = max(0, min(n_val, n - n_train))
+            n_test = max(0, n - n_train - n_val)
+            train_set.extend(items[:n_train])
+            val_set.extend(items[n_train:n_train + n_val])
+            test_set.extend(items[n_train + n_val:n_train + n_val + n_test])
+            continue
+
+        blocks = [items[i:i + bsize] for i in range(0, n, bsize)]
+        rng.shuffle(blocks)
+        nb = len(blocks)
+        nb_test = max(1, int(round(nb * test_ratio))) if test_ratio > 0.0 else 0
+        nb_val = max(1, int(round(nb * val_ratio)))
+        if nb_val + nb_test >= nb:
+            nb_test = max(0, nb - nb_val - 1)
+        for b in blocks[:nb_val]:
+            val_set.extend(b)
+        for b in blocks[nb_val:nb_val + nb_test]:
+            test_set.extend(b)
+        for b in blocks[nb_val + nb_test:]:
+            train_set.extend(b)
+
+    if len(val_set) < 2 and len(train_set) > 2:
+        needed = 2 - len(val_set)
+        val_set.extend(train_set[-needed:])
+        train_set = train_set[:-needed]
+
+    return train_set, val_set, test_set
+
+
+def auto_build_yolo_split(
+    raw_dir: str,
+    split_dir: str,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.0,
+) -> str:
+    """Split raw/images + raw/labels into train/, val/ (and optional test/) without leakage."""
     raw_img_dir = os.path.join(raw_dir, 'images')
     raw_lbl_dir = os.path.join(raw_dir, 'labels')
     cls_file = os.path.join(raw_dir, 'classes.txt')
@@ -46,16 +115,18 @@ def auto_build_yolo_split(raw_dir: str, split_dir: str, val_ratio: float = 0.15)
             'Hay duyet/gan nhan bang local_yolo_labeler.py truoc khi train.'
         )
 
-    rng = random.Random(42)
-    rng.shuffle(valid_pairs)
-    n_val = max(2, int(round(len(valid_pairs) * val_ratio)))
-    val_set = valid_pairs[:n_val]
-    train_set = valid_pairs[n_val:]
+    train_set, val_set, test_set = stratified_temporal_split(
+        valid_pairs, class_names, val_ratio=val_ratio, test_ratio=test_ratio
+    )
 
     if os.path.isdir(split_dir):
         shutil.rmtree(split_dir)
 
-    for sub, subset in [('train', train_set), ('val', val_set)]:
+    splits_to_write = [('train', train_set), ('val', val_set)]
+    if test_set:
+        splits_to_write.append(('test', test_set))
+
+    for sub, subset in splits_to_write:
         out_i = os.path.join(split_dir, 'images', sub)
         out_l = os.path.join(split_dir, 'labels', sub)
         os.makedirs(out_i, exist_ok=True)
@@ -69,14 +140,17 @@ def auto_build_yolo_split(raw_dir: str, split_dir: str, val_ratio: float = 0.15)
         'path': os.path.abspath(split_dir),
         'train': 'images/train',
         'val': 'images/val',
-        'names': dict(enumerate(class_names)),
     }
+    if test_set:
+        cfg['test'] = 'images/test'
+    cfg['names'] = dict(enumerate(class_names))
     with open(yaml_path, 'w', encoding='utf-8') as f:
         yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
 
+    test_str = f' | Test: {len(test_set)}' if test_set else ''
     print(
-        f'[Auto-Split] Tong {len(valid_pairs)} anh co nhan -> '
-        f'Train: {len(train_set)} | Val: {len(val_set)}'
+        f'[Auto-Split Temporal-Block] Tong {len(valid_pairs)} anh co nhan -> '
+        f'Train: {len(train_set)} | Val: {len(val_set)}{test_str}'
     )
     return yaml_path
 
@@ -122,7 +196,13 @@ def main() -> None:
     parser.add_argument(
         '--imgsz', type=int, default=640, help='Training image size (default: 640)'
     )
-    parser.add_argument('--batch', type=int, default=16, help='Batch size (default: 16)')
+    parser.add_argument('--batch', type=int, default=8, help='Batch size (default: 8)')
+    parser.add_argument(
+        '--test-ratio',
+        type=float,
+        default=0.0,
+        help='Optional hold-out test split ratio (e.g. 0.10 for independent test evaluation)',
+    )
     parser.add_argument(
         '--freeze',
         type=int,
@@ -167,7 +247,11 @@ def main() -> None:
             data_yaml = os.path.expanduser(args.data)
         else:
             split_dir = os.path.join(dataset_root, 'yolo_split')
-            data_yaml = auto_build_yolo_split(os.path.expanduser(args.raw_dir), split_dir)
+            data_yaml = auto_build_yolo_split(
+                os.path.expanduser(args.raw_dir),
+                split_dir,
+                test_ratio=max(0.0, min(0.30, float(args.test_ratio))),
+            )
 
         with open(data_yaml, 'r', encoding='utf-8') as f:
             cfg = yaml.safe_load(f)

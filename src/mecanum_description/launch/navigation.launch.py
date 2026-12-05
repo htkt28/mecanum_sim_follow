@@ -1,4 +1,4 @@
-"""Launch Nav2 stack (AMCL + MPPI Omni holonomic controller) and RViz2 for Mecanum robot."""
+"""Launch Nav2 stack (AMCL + DWB Omni holonomic controller) and RViz2 for Mecanum robot."""
 
 import os
 import sys
@@ -12,14 +12,17 @@ from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _fastdds_unicast import setup_virtualbox_gui_env  # noqa: E402, I100
+from _fastdds_unicast import (  # noqa: E402, I100
+    setup_fastdds_wifi_unicast,
+    setup_virtualbox_gui_env,
+)
 
 
 def generate_launch_description():
-    """Generate launch description for Nav2 holonomic navigation."""
+    """Generate launch description for Nav2 holonomic navigation (default: DWB Omni)."""
     pkg_path = get_package_share_directory('mecanum_description')
     default_map = os.path.join(pkg_path, 'maps', 'my_gazebo_map.yaml')
-    default_params = os.path.join(pkg_path, 'config', 'nav2_params.yaml')
+    default_params = os.path.join(pkg_path, 'config', 'nav2_params_dwb.yaml')
     default_rviz_config = os.path.join(pkg_path, 'rviz', 'mecanum.rviz')
 
     use_sim_time = LaunchConfiguration('use_sim_time')
@@ -28,6 +31,7 @@ def generate_launch_description():
     slam = LaunchConfiguration('slam')
     autostart = LaunchConfiguration('autostart')
     use_rviz = LaunchConfiguration('rviz')
+    pi_ip = LaunchConfiguration('pi_ip')
 
     declare_use_sim_time_cmd = DeclareLaunchArgument(
         'use_sim_time',
@@ -59,6 +63,18 @@ def generate_launch_description():
         default_value='true',
         description='Launch RViz2 configured for Navigation',
     )
+    declare_pi_ip_cmd = DeclareLaunchArgument(
+        'pi_ip',
+        default_value='auto',
+        description="Optional Raspberry Pi 5 IP (or 'auto') when use_sim_time:=false",
+    )
+
+    def _setup_env(context, *_a, **_k):
+        actions = list(setup_virtualbox_gui_env())
+        is_sim = use_sim_time.perform(context).strip().lower() in ('true', '1', 'yes')
+        if not is_sim:
+            actions.extend(setup_fastdds_wifi_unicast(explicit_peer_ip=pi_ip.perform(context)))
+        return actions
 
     nav2_bringup_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([
@@ -93,7 +109,8 @@ def generate_launch_description():
         declare_slam_cmd,
         declare_autostart_cmd,
         declare_rviz_cmd,
-        OpaqueFunction(function=lambda _ctx, *_a, **_k: setup_virtualbox_gui_env()),
+        declare_pi_ip_cmd,
+        OpaqueFunction(function=_setup_env),
         nav2_bringup_launch,
         node_rviz,
     ])

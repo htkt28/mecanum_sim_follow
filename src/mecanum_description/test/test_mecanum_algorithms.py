@@ -316,3 +316,50 @@ def test_color_classifier_and_workspace_root_resolution():
     expected_ws = os.path.dirname(os.path.dirname(PKG_ROOT))
     for mod in (tracker, collector, labeler, trainer):
         assert mod.detect_workspace_root(mod.__file__) == expected_ws
+
+
+def test_dwb_filters_target_box_lidar_points_at_close_standoff():
+    """Verify target-box LiDAR hits are excluded so DWB reaches 0.55m standoff cleanly."""
+    box_xy = (0.52, 0.0)
+    raw_obs = [(0.48, 0.0), (0.52, 0.04), (0.52, -0.04), (0.80, 0.45)]
+    filtered = follower.filter_target_box_obstacles(raw_obs, box_xy, clear_r=0.19)
+    assert filtered == [(0.80, 0.45)]
+
+    dwb = follower.HolonomicDWBController()
+    subgoal = (0.437, 0.0)
+    ref_path = [(0.0, 0.0), subgoal]
+    vx, vy, wz, _ = dwb.compute_velocity(
+        0.0, 0.0, 0.0,
+        subgoal_xy=subgoal,
+        box_xy=box_xy,
+        ref_path=ref_path,
+        obs_xy=filtered,
+        max_vx=0.18,
+        max_vy=0.15,
+        max_wz=0.45,
+    )
+    assert vx > 0.04
+    assert abs(vy) < 0.03
+    assert abs(wz) < 0.08
+
+
+def test_stratified_temporal_split_prevents_adjacent_frame_leakage():
+    """Verify temporal-block splitting stratifies all classes and supports hold-out test split."""
+    classes = ['hop_do', 'hop_vang', 'hop_xanh_la', 'hop_xanh_bien']
+    pairs = []
+    for cname in classes + ['hon_hop']:
+        for idx in range(1, 41):
+            stem = f'{cname}_{idx:04d}_100000'
+            pairs.append((f'{stem}.jpg', f'{stem}.txt'))
+
+    train_s, val_s, test_s = trainer.stratified_temporal_split(
+        pairs, classes, val_ratio=0.15, test_ratio=0.10, block_size=10
+    )
+    assert len(train_s) + len(val_s) + len(test_s) == len(pairs)
+    assert set(train_s).isdisjoint(set(val_s))
+    assert set(train_s).isdisjoint(set(test_s))
+    assert set(val_s).isdisjoint(set(test_s))
+    for cname in classes:
+        assert any(p[0].startswith(f'{cname}_') for p in train_s)
+        assert any(p[0].startswith(f'{cname}_') for p in val_s)
+        assert any(p[0].startswith(f'{cname}_') for p in test_s)
