@@ -2,6 +2,7 @@ build/
 install/
 log/
 .vscode/
+.pytest_cache/
 *.pyc
 __pycache__/
 esp32_mecanum_firmware/.pio/
@@ -10,3 +11,4 @@ esp32_mecanum_firmware/idedata.json
 !src/mecanum_description/models/custom_objects.onnx
 *.pt
 custom_yolo_dataset/
+HUONG_DAN_QUY_TRINH_CHAY_2_DE_TAI.md

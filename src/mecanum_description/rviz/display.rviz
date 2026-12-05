@@ -165,7 +165,7 @@ Visualization Manager:
           Value: true
         rear_right_wheel:
           Value: true
-      Marker Scale: 1
+      Marker Scale: 0.14
       Name: TF
       Show Arrows: true
       Show Axes: true
@@ -231,25 +231,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 11.792435646057129
+      Distance: 1.05
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: 0.015811877325177193
-        Y: -0.1929643154144287
-        Z: 0.1252657026052475
+        X: 0.05
+        Y: 0.00
+        Z: 0.22
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 0.785398006439209
+      Pitch: 0.32
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz)
-      Yaw: 0.785398006439209
+      Yaw: -1.10
     Saved: ~
 Window Geometry:
   Displays:

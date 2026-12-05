@@ -1,31 +1,23 @@
 <?xml version="1.0"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" xmlns:gz="http://gazebosim.org/schema" name="mecanum_robot">
 
-    <!-- 1. KHAI BÁO KÍCH THƯỚC KHUNG XE 2 TẦNG (ĐỀ TÀI 2: ROBOT MECANUM BÁM HỘP MÀU) -->
-    <!-- Tầng 1: Dài 30cm (0.30m), Rộng 24cm (0.24m), Dày 2cm (0.02m) -->
+    <!-- 1. KHAI BÁO KÍCH THƯỚC KHUNG XE 2 TẦNG KHÔNG TAY MÁY (PHƯƠNG ÁN 2 / ĐỀ TÀI 2: AI BÁM HỘP MÀU) -->
+    <!-- Tầng 1: Dài 30cm (0.30m), Rộng 24cm (0.24m), Dày 2cm (0.02m, z_floor: 8.0 -> 10.0cm) -->
     <xacro:property name="chassis_length" value="0.30"/>
     <xacro:property name="chassis_width" value="0.24"/>
     <xacro:property name="layer1_height" value="0.02"/>
 
-    <!-- Tầng 2: Dài 20cm (0.20m), Rộng 24cm (0.24m), Dày 2cm (0.02m -> mặt cạnh trước 2x24cm),
-         cao 8cm tính từ mặt trên Tầng 1, lùi sát đuôi xe (mép sau tại x = -0.15m, mép trước tại x = +0.05m) -->
+    <!-- Tầng 2: Dài 20cm (0.20m), Rộng 24cm (0.24m), Dày 3cm (0.03m):
+         4 trụ chống cao 8cm trên mặt Tầng 1 (10cm) -> mép dưới Tầng 2 cách sàn 18.0cm, mép trên cách sàn 21.0cm -->
     <xacro:property name="layer2_length" value="0.20"/>
     <xacro:property name="layer2_width" value="0.24"/>
     <xacro:property name="layer2_offset_x" value="${-(chassis_length - layer2_length)/2}"/>
-    <xacro:property name="layer2_elevation" value="0.08"/>
-    <xacro:property name="layer2_thickness" value="0.02"/>
+    <xacro:property name="layer2_elevation" value="0.11"/>
+    <xacro:property name="layer2_thickness" value="0.03"/>
     <xacro:property name="standoff_height" value="${layer2_elevation - layer2_thickness}"/>
     <xacro:property name="standoff_radius" value="0.006"/>
     <xacro:property name="chassis_total_height" value="${layer1_height + layer2_elevation}"/>
     <xacro:property name="chassis_mass" value="4.2"/>
-
-    <!-- Cụm Camera RGB-D Orbbec Astra Pro (ngang 17cm, cao 3cm, sâu 4cm)
-         gá chính giữa tâm hình chữ nhật mặt cạnh trước 2x24cm của Tầng 2 -->
-    <xacro:property name="cam_depth_x" value="0.04"/>
-    <xacro:property name="cam_width_y" value="0.17"/>
-    <xacro:property name="cam_height_z" value="0.03"/>
-    <xacro:property name="layer2_front_x" value="${layer2_offset_x + layer2_length/2}"/>
-    <xacro:property name="layer2_center_z" value="${layer1_height/2 + layer2_elevation - layer2_thickness/2}"/>
 
     <!-- 2. KÍCH THƯỚC BÁNH XE MECANUM -->
     <xacro:property name="wheel_radius" value="0.0485"/>
@@ -35,7 +27,36 @@
     <!-- 3. TỌA ĐỘ ĐẶT BÁNH (Lx + Ly = 0.125 + 0.15 = 0.275m) -->
     <xacro:property name="wheel_offset_x" value="0.125"/>
     <xacro:property name="wheel_offset_y" value="0.15"/>
-    <xacro:property name="wheel_to_layer1_bottom_z" value="0.03"/>
+    <xacro:property name="wheel_to_layer1_bottom_z" value="0.0315"/>
+    <xacro:property name="chassis_origin_z" value="${wheel_radius + wheel_to_layer1_bottom_z + layer1_height/2}"/>
+    <xacro:property name="layer2_bottom_floor_z" value="${wheel_radius + wheel_to_layer1_bottom_z + layer1_height + layer2_elevation - layer2_thickness}"/>
+
+    <!-- 4. CỘT 2x2x30cm ỐP MẶT SAU TẦNG 2 + ĐẾ 6.0x5.5x1.4cm + ORBBEC ASTRA PRO SONG SONG MẶT ĐẤT (0°):
+         - Cột 2.0x2.0cm dài 30.0cm ốp sát mặt sau Tầng 2 (x: -17.0 -> -15.0cm, tâm x = -0.160m),
+           mặt đáy cột bằng phẳng mặt đáy Tầng 2 (z_floor: 18.0 -> 48.0cm, nhô 27.0cm trên Tầng 2)
+         - Đế chữ nhật: dài 6.0cm (X: -17.0 -> -11.0cm), rộng 5.5cm (Y: ±2.75cm), dày 1.4cm (z_floor: 48.0 -> 49.4cm)
+         - Thân cam chính đặt NGỬA bên trên đế, phương SONG SONG MẶT ĐẤT (pitch = 0°):
+           ngang 16.5cm, cao 3.0cm, sâu trước-sau 4.0cm (X: -15.0 -> -11.0cm, mép trước trùng mép trước đế -11.0cm);
+           đỉnh cam cách đáy đế đúng 4.6cm (z_floor: 49.6 -> 52.6cm, tâm z = 51.1cm);
+           tâm thấu kính RGB số 4 tại (x = -11.29cm, y = +1.25cm, z = 51.10cm) trong base_link -->
+    <xacro:arg name="cam_pitch_deg" default="0.0"/>
+    <xacro:property name="cam_depth_x" value="0.040"/>
+    <xacro:property name="cam_width_y" value="0.165"/>
+    <xacro:property name="cam_height_z" value="0.030"/>
+    <xacro:property name="cam_foot_len_x" value="0.060"/>
+    <xacro:property name="cam_foot_width_y" value="0.055"/>
+    <xacro:property name="cam_foot_thick_z" value="0.014"/>
+    <xacro:property name="cam_mast_size_xy" value="0.020"/>
+    <xacro:property name="cam_mast_total_len" value="0.300"/>
+    <xacro:property name="cam_mast_x" value="-0.160"/>
+    <xacro:property name="cam_mast_top_floor_z" value="${layer2_bottom_floor_z + cam_mast_total_len}"/>
+    <xacro:property name="cam_pitch_rad" value="${$(arg cam_pitch_deg) * pi / 180.0}"/>
+    <xacro:property name="cam_hinge_floor_z" value="${cam_mast_top_floor_z + 0.016}"/>
+    <xacro:property name="cam_body_x" value="${-0.110 - 0.020 * cos(cam_pitch_rad) + 0.015 * sin(cam_pitch_rad)}"/>
+    <xacro:property name="cam_body_floor_z" value="${cam_hinge_floor_z + 0.020 * sin(cam_pitch_rad) + 0.015 * cos(cam_pitch_rad)}"/>
+    <!-- Khoảng cách từ tâm khối cam ra điểm nút quang học thấu kính RGB (+1.713cm dọc +X_cam, +1.25cm dọc +Y_cam) -->
+    <xacro:property name="cam_opt_local_x" value="0.01712"/>
+    <xacro:property name="cam_opt_local_y" value="0.0125"/>
 
     <!-- ================= CÔNG THỨC TÍNH QUÁN TÍNH TỰ ĐỘNG ================= -->
     <xacro:macro name="inertial_box" params="mass x y z *origin">
@@ -65,6 +86,9 @@
     <material name="grey">
         <color rgba="0.55 0.58 0.62 1"/>
     </material>
+    <material name="dark_grey">
+        <color rgba="0.26 0.28 0.32 1"/>
+    </material>
     <material name="orange">
         <color rgba="1 0.3 0.1 1"/>
     </material>
@@ -86,11 +110,11 @@
 
     <link name="base_footprint"/>
 
-    <!-- ================= THÂN XE KẾT CẤU 2 TẦNG ================= -->
+    <!-- ================= THÂN XE KẾT CẤU 2 TẦNG KHÔNG TAY MÁY ================= -->
     <joint name="chassis_joint" type="fixed">
         <parent link="base_link"/>
         <child link="chassis"/>
-        <origin xyz="0 0 ${wheel_radius + wheel_to_layer1_bottom_z + layer1_height/2}" rpy="0 0 0"/>
+        <origin xyz="0 0 ${chassis_origin_z}" rpy="0 0 0"/>
     </joint>
 
     <xacro:macro name="standoff_visual" params="x_sign y_sign">
@@ -104,7 +128,7 @@
     </xacro:macro>
 
     <link name="chassis">
-        <!-- Tầng 1: Đế dưới 30x24cm, dày 2cm -->
+        <!-- Tầng 1: Đế dưới 30x24cm, dày 2cm (z_floor: 8.0 -> 10.0cm) -->
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0"/>
             <geometry>
@@ -113,35 +137,61 @@
             <material name="white"/>
         </visual>
 
-        <!-- 4 Trụ chống tại 4 góc Tầng 2 -->
+        <!-- 4 Trụ chống cao 8.0cm tại 4 góc Tầng 2 (z_floor: 10.0 -> 18.0cm) -->
         <xacro:standoff_visual x_sign="1"  y_sign="1"/>
         <xacro:standoff_visual x_sign="1"  y_sign="-1"/>
         <xacro:standoff_visual x_sign="-1" y_sign="1"/>
         <xacro:standoff_visual x_sign="-1" y_sign="-1"/>
 
-        <!-- Tầng 2: 20x24cm, dày 2cm (mặt trước 2x24cm tại x = +0.05m), lùi sát đuôi xe -->
+        <!-- Tầng 2: 20x24cm, dày 3.0cm (z_floor: 18.0 -> 21.0cm), lùi sát đuôi xe (x: -15.0 -> +5.0cm) -->
         <visual>
-            <origin xyz="${layer2_offset_x} 0 ${layer2_center_z}" rpy="0 0 0"/>
+            <origin xyz="${layer2_offset_x} 0 ${layer1_height/2 + layer2_elevation - layer2_thickness/2}" rpy="0 0 0"/>
             <geometry>
                 <box size="${layer2_length} ${layer2_width} ${layer2_thickness}"/>
             </geometry>
             <material name="white"/>
         </visual>
 
-        <!-- Khớp gá kẹp bắt chính giữa tâm mặt trước 2x24cm của Tầng 2 -->
+        <!-- Cột vuông 2.0x2.0cm dài 30.0cm ốp sát mặt sau Tầng 2, bằng đáy Tầng 2 (z_floor: 18.0 -> 48.0cm) -->
         <visual>
-            <origin xyz="${layer2_front_x - 0.004} 0 ${layer2_center_z}" rpy="0 0 0"/>
+            <origin xyz="${cam_mast_x} 0 ${layer2_bottom_floor_z + cam_mast_total_len/2 - chassis_origin_z}" rpy="0 0 0"/>
             <geometry>
-                <box size="0.012 0.065 0.024"/>
+                <box size="${cam_mast_size_xy} ${cam_mast_size_xy} ${cam_mast_total_len}"/>
             </geometry>
             <material name="grey"/>
         </visual>
 
-        <!-- Khung va chạm bao toàn bộ khối 2 tầng -->
+        <!-- Đế chữ nhật Camera: dài 6.0cm (X: -17.0 -> -11.0cm), rộng 5.5cm (Y: ±2.75cm), dày 1.4cm (z_floor: 48.0 -> 49.4cm) -->
+        <visual>
+            <origin xyz="${-0.170 + cam_foot_len_x/2} 0 ${cam_mast_top_floor_z + cam_foot_thick_z/2 - chassis_origin_z}" rpy="0 0 0"/>
+            <geometry>
+                <box size="${cam_foot_len_x} ${cam_foot_width_y} ${cam_foot_thick_z}"/>
+            </geometry>
+            <material name="black"/>
+        </visual>
+
+        <!-- Cổ bản lề gập góc (Angle adjustment) nối từ mặt trên đế lên đáy thân Camera -->
+        <visual>
+            <origin xyz="-0.132 0 ${cam_mast_top_floor_z + 0.021 - chassis_origin_z}" rpy="0 ${cam_pitch_rad * 0.65} 0"/>
+            <geometry>
+                <box size="0.036 0.044 0.014"/>
+            </geometry>
+            <material name="dark_grey"/>
+        </visual>
+
+        <!-- Khung va chạm bao khối 2 tầng -->
         <collision>
             <origin xyz="0 0 ${layer2_elevation/2}" rpy="0 0 0"/>
             <geometry>
                 <box size="${chassis_length} ${chassis_width} ${chassis_total_height}"/>
+            </geometry>
+        </collision>
+
+        <!-- Khung va chạm phần trên cột (từ z_floor = 26cm trở lên, cao hơn hẳn mặt quét LiDAR LD14 23cm) -->
+        <collision>
+            <origin xyz="${cam_mast_x} 0 ${(0.260 + cam_mast_top_floor_z)/2 - chassis_origin_z}" rpy="0 0 0"/>
+            <geometry>
+                <box size="${cam_mast_size_xy} ${cam_mast_size_xy} ${cam_mast_top_floor_z - 0.260}"/>
             </geometry>
         </collision>
 
@@ -150,18 +200,15 @@
         </xacro:inertial_box>
     </link>
 
-    <!-- ================= CỤM CAMERA RGB-D ORBBEC ASTRA PRO TRÊN MÉP TRƯỚC TẦNG 2 ================= -->
-    <!-- Tâm khung Camera (sâu 4cm, ngang 17cm, cao 3cm) đặt đúng chính giữa tâm cạnh 2x24cm của Tầng 2:
-         x chạy từ +5.0cm -> +9.0cm (tâm +7.0cm), y = 0, z trùng tâm tấm Tầng 2 (chỉ cao hơn mặt Tầng 2 đúng 5mm,
-         thấp hơn mặt phẳng tia laser của LiDAR LD14 ~2.5cm nên không che khuất tia quét 360 độ!) -->
+    <!-- ================= CỤM CAMERA RGB-D ORBBEC ASTRA PRO SONG SONG MẶT ĐẤT (0°) ================= -->
     <joint name="camera_joint" type="fixed">
         <parent link="chassis"/>
         <child link="camera_link"/>
-        <origin xyz="${layer2_front_x + cam_depth_x/2} 0 ${layer2_center_z}" rpy="0 0 0"/>
+        <origin xyz="${cam_body_x} 0 ${cam_body_floor_z - chassis_origin_z}" rpy="0 ${cam_pitch_rad} 0"/>
     </joint>
 
     <link name="camera_link">
-        <!-- Thân vỏ đen Astra Pro 4 x 17 x 3 cm -->
+        <!-- Thân vỏ đen Astra Pro ngang 16.5cm x sâu 4.0cm x cao 3.0cm -->
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0"/>
             <geometry>
@@ -169,34 +216,27 @@
             </geometry>
             <material name="black"/>
         </visual>
-        <!-- Mặt kính quang học phía trước & 3 cụm thấu kính RGB / IR / Laser Projector -->
+        <!-- Ba thấu kính mặt trước đúng bản vẽ Orbbec: (2) IR Projector y=-3.75cm, (4) RGB y=+1.25cm, (5) IR Cam y=+3.75cm -->
         <visual>
-            <origin xyz="${cam_depth_x/2 + 0.0008} 0 0" rpy="0 0 0"/>
+            <origin xyz="0.019 0.0125 0" rpy="0 ${pi/2} 0"/>
             <geometry>
-                <box size="0.0016 0.145 0.020"/>
+                <cylinder radius="0.0075" length="0.004"/>
+            </geometry>
+            <material name="blue"/>
+        </visual>
+        <visual>
+            <origin xyz="0.019 0.0375 0" rpy="0 ${pi/2} 0"/>
+            <geometry>
+                <cylinder radius="0.0070" length="0.004"/>
             </geometry>
             <material name="grey"/>
         </visual>
         <visual>
-            <origin xyz="${cam_depth_x/2 + 0.0018} 0 0" rpy="0 ${pi/2} 0"/>
+            <origin xyz="0.019 -0.0375 0" rpy="0 ${pi/2} 0"/>
             <geometry>
-                <cylinder radius="0.0065" length="0.002"/>
+                <cylinder radius="0.0070" length="0.004"/>
             </geometry>
-            <material name="blue"/>
-        </visual>
-        <visual>
-            <origin xyz="${cam_depth_x/2 + 0.0018} 0.042 0" rpy="0 ${pi/2} 0"/>
-            <geometry>
-                <cylinder radius="0.0055" length="0.002"/>
-            </geometry>
-            <material name="blue"/>
-        </visual>
-        <visual>
-            <origin xyz="${cam_depth_x/2 + 0.0018} -0.042 0" rpy="0 ${pi/2} 0"/>
-            <geometry>
-                <cylinder radius="0.0055" length="0.002"/>
-            </geometry>
-            <material name="blue"/>
+            <material name="grey"/>
         </visual>
         <collision>
             <origin xyz="0 0 0" rpy="0 0 0"/>
@@ -209,7 +249,7 @@
     <joint name="camera_optical_joint" type="fixed">
         <parent link="camera_link"/>
         <child link="camera_color_optical_frame"/>
-        <origin xyz="${cam_depth_x/2} 0 0" rpy="${-pi/2} 0 ${-pi/2}"/>
+        <origin xyz="${cam_opt_local_x} ${cam_opt_local_y} 0" rpy="${-pi/2} 0 ${-pi/2}"/>
     </joint>
 
     <link name="camera_color_optical_frame"/>

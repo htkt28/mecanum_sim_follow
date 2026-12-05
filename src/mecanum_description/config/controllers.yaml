@@ -35,18 +35,18 @@ mecanum_base_controller:
 
     linear:
       x:
-        max_velocity: 0.5
-        min_velocity: -0.5
-        max_acceleration: 0.6
-        max_deceleration: -0.8
+        max_velocity: 0.22
+        min_velocity: -0.20
+        max_acceleration: 0.35
+        max_deceleration: -0.50
       y:
-        max_velocity: 0.5
-        min_velocity: -0.5
-        max_acceleration: 0.6
-        max_deceleration: -0.8
+        max_velocity: 0.18
+        min_velocity: -0.18
+        max_acceleration: 0.28
+        max_deceleration: -0.45
     angular:
       z:
-        max_velocity: 1.2
-        min_velocity: -1.2
-        max_acceleration: 1.0
-        max_deceleration: -1.2
+        max_velocity: 0.55
+        min_velocity: -0.55
+        max_acceleration: 0.80
+        max_deceleration: -1.00

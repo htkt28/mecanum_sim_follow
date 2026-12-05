@@ -12,9 +12,14 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
-    """Start Astra Pro RGB-D camera and interactive dataset collector GUI."""
-    astra_pkg = get_package_share_directory('astra_camera')
-    astra_launch_file = os.path.join(astra_pkg, 'launch', 'astra_pro.launch.xml')
+    """Start Astra Pro RGB-D camera (if installed) and interactive dataset collector GUI."""
+    try:
+        astra_pkg = get_package_share_directory('astra_camera')
+        astra_launch_file = os.path.join(astra_pkg, 'launch', 'astra_pro.launch.xml')
+        has_astra_pkg = True
+    except Exception:
+        astra_launch_file = ''
+        has_astra_pkg = False
 
     camera_mode = LaunchConfiguration('camera_mode')
     target_per_class = LaunchConfiguration('target_per_class')
@@ -36,20 +41,28 @@ def generate_launch_description():
         description='Automatically generate draft YOLO .txt bounding boxes while capturing',
     )
 
-    start_astra = PythonExpression(["'", camera_mode, "' == 'astra'"])
+    actions = [
+        declare_camera_mode,
+        declare_target,
+        declare_prelabel,
+    ]
 
-    astra_camera_launch = IncludeLaunchDescription(
-        AnyLaunchDescriptionSource(astra_launch_file),
-        launch_arguments={
-            'depth_registration': 'true',
-            'enable_point_cloud': 'false',
-            'enable_colored_point_cloud': 'false',
-            'color_fps': '15',
-            'depth_fps': '15',
-            'enable_ir': 'false',
-        }.items(),
-        condition=IfCondition(start_astra),
-    )
+    if has_astra_pkg:
+        start_astra = PythonExpression(["'", camera_mode, "' == 'astra'"])
+        actions.append(
+            IncludeLaunchDescription(
+                AnyLaunchDescriptionSource(astra_launch_file),
+                launch_arguments={
+                    'depth_registration': 'true',
+                    'enable_point_cloud': 'false',
+                    'enable_colored_point_cloud': 'false',
+                    'color_fps': '15',
+                    'depth_fps': '15',
+                    'enable_ir': 'false',
+                }.items(),
+                condition=IfCondition(start_astra),
+            )
+        )
 
     collector_node = Node(
         package='mecanum_description',
@@ -63,10 +76,5 @@ def generate_launch_description():
         }],
     )
 
-    return LaunchDescription([
-        declare_camera_mode,
-        declare_target,
-        declare_prelabel,
-        astra_camera_launch,
-        collector_node,
-    ])
+    actions.append(collector_node)
+    return LaunchDescription(actions)

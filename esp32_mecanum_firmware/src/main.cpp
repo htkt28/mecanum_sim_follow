@@ -53,9 +53,15 @@ const float GRAVITY_MSS = 9.80665f;
 
 float Kp = 220.0f, Ki = 850.0f, Kd = 8.0f;
 
+// Giới hạn tốc độ bánh & độ dốc gia tốc đề-pa êm chống trượt con lăn Mecanum 45°
+const float MAX_WHEEL_VEL   = 0.28f; // m/s
+const float MAX_WHEEL_ACCEL = 0.85f; // m/s^2
+const float MAX_WHEEL_DECEL = 1.25f; // m/s^2
+
 int64_t prev_count[NUM_WHEELS] = {0, 0, 0, 0};
 float velocity[NUM_WHEELS]     = {0.0f, 0.0f, 0.0f, 0.0f};
 float target_vel[NUM_WHEELS]   = {0.0f, 0.0f, 0.0f, 0.0f};
+float ramped_vel[NUM_WHEELS]   = {0.0f, 0.0f, 0.0f, 0.0f};
 
 float integral[NUM_WHEELS]     = {0.0f, 0.0f, 0.0f, 0.0f};
 float prev_error[NUM_WHEELS]   = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -107,6 +113,7 @@ int computePID(int i, float setpoint, float measured, float dt_sec) {
 void stopRobot() {
   for (int i = 0; i < NUM_WHEELS; i++) {
     target_vel[i] = 0.0f;
+    ramped_vel[i] = 0.0f;
     integral[i] = 0.0f;
     prev_error[i] = 0.0f;
     setMotorPWM(i, 0);
@@ -115,14 +122,27 @@ void stopRobot() {
 
 void applyBodyTwist(float vx, float vy, float wz) {
   if (fabsf(vx) < 0.001f && fabsf(vy) < 0.001f && fabsf(wz) < 0.001f) {
-    stopRobot();
+    for (int i = 0; i < NUM_WHEELS; i++) {
+      target_vel[i] = 0.0f;
+    }
     return;
   }
   float rot = LX_PLUS_LY * wz;
-  target_vel[IDX_FL] = vx - vy - rot;
-  target_vel[IDX_FR] = vx + vy + rot;
-  target_vel[IDX_RR] = vx - vy + rot;
-  target_vel[IDX_RL] = vx + vy - rot;
+  float raw_w[NUM_WHEELS];
+  raw_w[IDX_FL] = vx - vy - rot;
+  raw_w[IDX_FR] = vx + vy + rot;
+  raw_w[IDX_RR] = vx - vy + rot;
+  raw_w[IDX_RL] = vx + vy - rot;
+
+  float peak = 0.0f;
+  for (int i = 0; i < NUM_WHEELS; i++) {
+    float av = fabsf(raw_w[i]);
+    if (av > peak) peak = av;
+  }
+  float scale = (peak > MAX_WHEEL_VEL && peak > 1e-5f) ? (MAX_WHEEL_VEL / peak) : 1.0f;
+  for (int i = 0; i < NUM_WHEELS; i++) {
+    target_vel[i] = raw_w[i] * scale;
+  }
 }
 
 void processSerialLine(char *line) {
@@ -234,7 +254,15 @@ void loop() {
       float raw_vel = (((float)delta_count / PULSES_PER_REV) * WHEEL_CIRCUMFERENCE) / dt_sec;
       velocity[i] = 0.7f * raw_vel + 0.3f * velocity[i];
 
-      int pwm = computePID(i, target_vel[i], velocity[i], dt_sec);
+      bool is_acc = (fabsf(target_vel[i]) > fabsf(ramped_vel[i])) &&
+                    (target_vel[i] * ramped_vel[i] >= -1e-5f);
+      float max_dv = (is_acc ? MAX_WHEEL_ACCEL : MAX_WHEEL_DECEL) * dt_sec;
+      ramped_vel[i] += constrain(target_vel[i] - ramped_vel[i], -max_dv, max_dv);
+      if (fabsf(target_vel[i]) < 0.001f && fabsf(ramped_vel[i]) < 0.004f) {
+        ramped_vel[i] = 0.0f;
+      }
+
+      int pwm = computePID(i, ramped_vel[i], velocity[i], dt_sec);
       setMotorPWM(i, pwm);
 
       wheel_pos_rad[i] = ((float)current_count / PULSES_PER_REV) * TWO_PI;

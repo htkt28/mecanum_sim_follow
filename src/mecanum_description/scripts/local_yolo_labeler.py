@@ -193,12 +193,26 @@ class LocalYoloLabeler:
         cv2.destroyAllWindows()
 
 
+def detect_workspace_root(script_path: str = __file__) -> str:
+    """Resolve enclosing ROS 2 workspace root from either src/ or install/ layout."""
+    cur = os.path.dirname(os.path.abspath(script_path))
+    for _ in range(6):
+        if os.path.isdir(os.path.join(cur, 'src', 'mecanum_description')):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.expanduser('~/mecanum_box_follower_ws')
+
+
 def main() -> None:
     """Parse CLI options and launch Local YOLO Labeler."""
+    default_raw_dir = os.path.join(detect_workspace_root(__file__), 'custom_yolo_dataset', 'raw')
     parser = argparse.ArgumentParser(description='Local OpenCV YOLO Labeler')
     parser.add_argument(
         '--dir',
-        default='~/mecanum_sim_ws/custom_yolo_dataset/raw',
+        default=default_raw_dir,
         help='Raw dataset folder containing images/ and labels/',
     )
     args = parser.parse_args()

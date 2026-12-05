@@ -81,8 +81,22 @@ def auto_build_yolo_split(raw_dir: str, split_dir: str, val_ratio: float = 0.15)
     return yaml_path
 
 
+def detect_workspace_root(script_path: str = __file__) -> str:
+    """Resolve enclosing ROS 2 workspace root from either src/ or install/ layout."""
+    cur = os.path.dirname(os.path.abspath(script_path))
+    for _ in range(6):
+        if os.path.isdir(os.path.join(cur, 'src', 'mecanum_description')):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.expanduser('~/mecanum_box_follower_ws')
+
+
 def main() -> None:
     """Train custom YOLO11n locally on Laptop and export custom_objects.onnx."""
+    ws_root = detect_workspace_root(__file__)
     parser = argparse.ArgumentParser(
         description='Local YOLO11n Trainer & ONNX Exporter for Mecanum Robot'
     )
@@ -93,10 +107,10 @@ def main() -> None:
     )
     parser.add_argument(
         '--raw-dir',
-        default=os.path.expanduser('~/mecanum_sim_ws/custom_yolo_dataset/raw'),
+        default=os.path.join(ws_root, 'custom_yolo_dataset', 'raw'),
         help='Raw dataset folder collected by astra_dataset_collector.py',
     )
-    default_ckpt = os.path.expanduser('~/mecanum_sim_ws/yolo11n.pt')
+    default_ckpt = os.path.join(ws_root, 'yolo11n.pt')
     if not os.path.isfile(default_ckpt):
         default_ckpt = 'yolo11n.pt'
     parser.add_argument(
@@ -117,7 +131,7 @@ def main() -> None:
     )
     parser.add_argument(
         '--out-dir',
-        default=os.path.expanduser('~/mecanum_sim_ws/src/mecanum_description/models'),
+        default=os.path.join(ws_root, 'src', 'mecanum_description', 'models'),
         help='Output folder for custom_objects.onnx and custom_classes.txt',
     )
     parser.add_argument(
@@ -129,15 +143,14 @@ def main() -> None:
 
     from ultralytics import YOLO
 
-    run_root = os.path.expanduser('~/mecanum_sim_ws/custom_yolo_dataset/runs')
+    dataset_root = os.path.dirname(os.path.abspath(os.path.expanduser(args.raw_dir)).rstrip('/'))
+    run_root = os.path.join(dataset_root, 'runs')
     last_ckpt = os.path.join(run_root, 'mecanum_4colors', 'weights', 'last.pt')
 
     if args.resume:
         if not os.path.isfile(last_ckpt):
             raise SystemExit(f'Khong tim thay file last.pt de resume tai: {last_ckpt}')
-        split_yaml = os.path.expanduser(
-            '~/mecanum_sim_ws/custom_yolo_dataset/yolo_split/data.yaml'
-        )
+        split_yaml = os.path.join(dataset_root, 'yolo_split', 'data.yaml')
         with open(split_yaml, 'r', encoding='utf-8') as f:
             cfg = yaml.safe_load(f)
         names = cfg.get('names', [])
@@ -153,8 +166,8 @@ def main() -> None:
         if args.data:
             data_yaml = os.path.expanduser(args.data)
         else:
-            split_dir = os.path.join(os.path.dirname(args.raw_dir.rstrip('/')), 'yolo_split')
-            data_yaml = auto_build_yolo_split(args.raw_dir, split_dir)
+            split_dir = os.path.join(dataset_root, 'yolo_split')
+            data_yaml = auto_build_yolo_split(os.path.expanduser(args.raw_dir), split_dir)
 
         with open(data_yaml, 'r', encoding='utf-8') as f:
             cfg = yaml.safe_load(f)
@@ -183,9 +196,10 @@ def main() -> None:
     best_model = YOLO(best_pt)
     exported_onnx = best_model.export(format='onnx', imgsz=[480, 640], simplify=False)
 
-    os.makedirs(args.out_dir, exist_ok=True)
-    target_onnx = os.path.join(args.out_dir, 'custom_objects.onnx')
-    target_txt = os.path.join(args.out_dir, 'custom_classes.txt')
+    out_dir = os.path.expanduser(args.out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    target_onnx = os.path.join(out_dir, 'custom_objects.onnx')
+    target_txt = os.path.join(out_dir, 'custom_classes.txt')
 
     shutil.copy2(str(exported_onnx), target_onnx)
     with open(target_txt, 'w', encoding='utf-8') as f:
@@ -193,8 +207,8 @@ def main() -> None:
             f.write(f'{cname}\n')
 
     # Đồng bộ thẳng sang thư mục install nếu đã build trước đó để chạy ngay không cần build lại
-    install_models = os.path.expanduser(
-        '~/mecanum_sim_ws/install/mecanum_description/share/mecanum_description/models'
+    install_models = os.path.join(
+        ws_root, 'install', 'mecanum_description', 'share', 'mecanum_description', 'models'
     )
     if os.path.isdir(install_models):
         shutil.copy2(target_onnx, os.path.join(install_models, 'custom_objects.onnx'))

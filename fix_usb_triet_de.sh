@@ -1,15 +1,57 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# SỬA TRIỆT ĐỂ LỖI SẬP CỔNG USB (AMD Renoir/Cezanne xHCI HC died) & MẤT BLUETOOTH
-# Dành cho: Lenovo IdeaPad Gaming 3 15ACH6 (Ubuntu 24.04) + ESP32 CP2102
-# Chạy 1 lần duy nhất: sudo /home/huyqn/mecanum_sim_ws/fix_usb_triet_de.sh
+# CẤU HÌNH UDEV ESP32 (Laptop & Pi 5) + SỬA LỖI AMD xHCI (CHỈ DÀNH CHO LAPTOP)
+# - Trên Raspberry Pi 5 hoặc máy Linux bất kỳ (chỉ cài luật udev /dev/esp32):
+#     sudo bash /home/huyqn/mecanum_box_follower_ws/fix_usb_triet_de.sh --udev-only
+# - Trên Laptop Lenovo IdeaPad Gaming 3 15ACH6 (Ubuntu 24.04 + AMD Renoir/Cezanne):
+#     sudo bash /home/huyqn/mecanum_box_follower_ws/fix_usb_triet_de.sh
 # ==============================================================================
 set -euo pipefail
 
+SCRIPT_PATH="$(readlink -f "$0")"
+UDEV_ONLY=0
+if [ "${1:-}" = "--udev-only" ]; then
+    UDEV_ONLY=1
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
     echo "❌ Vui lòng chạy bằng quyền sudo:"
-    echo "   sudo /home/huyqn/mecanum_sim_ws/fix_usb_triet_de.sh"
+    echo "   sudo bash ${SCRIPT_PATH} ${1:-}"
     exit 1
+fi
+
+install_esp32_udev() {
+    echo "======================================================================"
+    echo "🔧 Gỡ brltty & cấu hình udev chặn ModemManager chọc phá ESP32..."
+    echo "======================================================================"
+    if dpkg -l brltty 2>/dev/null | grep -q '^ii'; then
+        DEBIAN_FRONTEND=noninteractive apt-get remove -y brltty >/dev/null 2>&1 || true
+        echo "   ✔ Đã gỡ bỏ gói brltty gây xung đột CP2102."
+    fi
+
+    cat <<'EOF' > /etc/udev/rules.d/99-esp32-robot.rules
+# Chặn ModemManager quét nhầm ESP32 / Arduino khi rút cắm nóng & tạo /dev/esp32
+SUBSYSTEM=="usb", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666", SYMLINK+="esp32"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1a86", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="303a", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
+EOF
+
+    udevadm control --reload-rules
+    udevadm trigger --subsystem-match=usb --subsystem-match=tty || true
+    echo "   ✔ Đã nạp luật udev /etc/udev/rules.d/99-esp32-robot.rules."
+}
+
+if [ "$UDEV_ONLY" -eq 1 ] || [ "$(uname -m)" != "x86_64" ] || [ ! -d /sys/bus/pci/devices/0000:05:00.3 ]; then
+    if [ "$UDEV_ONLY" -eq 0 ]; then
+        echo "ℹ️ Không phát hiện cấu hình AMD xHCI 0000:05:00.3 (ví dụ đang chạy trên Raspberry Pi 5)."
+        echo "   -> Tự động chuyển sang chế độ an toàn --udev-only (KHÔNG đụng PCI/GRUB)!"
+    fi
+    install_esp32_udev
+    ls -la /dev/ttyUSB* /dev/esp32 /dev/serial/by-id/* 2>/dev/null || echo "ℹ️ Hiện ESP32 chưa cắm hoặc hãy cắm lại dây USB ESP32."
+    exit 0
 fi
 
 echo "======================================================================"
@@ -36,27 +78,7 @@ sleep 1.2
 systemctl restart bluetooth.service || true
 echo "   ✔ Đã khôi phục nhánh USB 0000:05:00.3 và khởi động lại Bluetooth!"
 
-echo "======================================================================"
-echo "🔧 [3/5] Gỡ brltty & cấu hình udev chặn ModemManager chọc phá ESP32..."
-echo "======================================================================"
-if dpkg -l brltty 2>/dev/null | grep -q '^ii'; then
-    DEBIAN_FRONTEND=noninteractive apt-get remove -y brltty >/dev/null 2>&1 || true
-    echo "   ✔ Đã gỡ bỏ gói brltty gây xung đột CP2102."
-fi
-
-cat <<'EOF' > /etc/udev/rules.d/99-esp32-robot.rules
-# Chặn ModemManager quét nhầm ESP32 / Arduino khi rút cắm nóng & tạo /dev/esp32
-SUBSYSTEM=="usb", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666", SYMLINK+="esp32"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="1a86", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="303a", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1", MODE="0666"
-EOF
-
-udevadm control --reload-rules
-udevadm trigger --subsystem-match=usb --subsystem-match=tty || true
-echo "   ✔ Đã nạp luật udev /etc/udev/rules.d/99-esp32-robot.rules."
+install_esp32_udev
 
 echo "======================================================================"
 echo "🔧 [4/5] Cài đặt dịch vụ Tự Động Hồi Sinh USB ngầm (amd-xhci-autoheal)..."

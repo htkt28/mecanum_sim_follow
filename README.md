@@ -5,45 +5,129 @@
 [![Hardware](https://img.shields.io/badge/Hardware-Raspberry_Pi_5_%2B_ESP32_%2B_Astra_Pro-crimson.svg)](https://www.raspberrypi.com/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
 
-Dự án **Robot tự hành đa hướng 4 bánh Mecanum ứng dụng Thị giác AI (`YOLO11n`) nhận diện & bám theo khối hộp màu kết hợp SLAM/Nav2**, triển khai đồng bộ từ **Mô phỏng Gazebo Harmonic** đến **Phần cứng thực tế** (`Raspberry Pi 5` + `ESP32` + `4× BTS7960` + `LiDAR LDobot LD14` + `IMU MPU6050` + `Camera RGB-D Orbbec Astra Pro` gá trên mép trước Tầng 2).
+Dự án **Robot tự hành đa hướng 4 bánh Mecanum (2 tầng không tay máy) ứng dụng Thị giác AI (`YOLO11n`) nhận diện & bám theo khối hộp màu kết hợp tránh vật cản `Holonomic DWB / Nav2-DWB / Inflated A*`**, triển khai đồng bộ từ **Mô phỏng Gazebo Harmonic** đến **Phần cứng thực tế** (`Raspberry Pi 5` + `ESP32` + `4× BTS7960` + `LiDAR LDobot LD14` + `IMU MPU6050` + `Camera RGB-D Orbbec Astra Pro` đặt xuôi chiều, **phương song song mặt đất `0°`** trên cột sau `2×2×30 cm`).
 
 ---
 
 ## ✨ Tính năng nổi bật
 
-* **Mô hình 3D URDF 2 Tầng Chuẩn Thực Tế (`robot_core.xacro`):**
-  * **Tầng 1:** `30 × 24 × 2 cm` · **Tầng 2:** `20 × 24 × 2 cm` đặt lùi sát đuôi xe.
-  * **Camera RGB-D Orbbec Astra Pro (`17 × 3 × 4 cm`):** Gá chính giữa tâm mặt cạnh trước `2 × 24 cm` của Tầng 2 (mép trên chỉ nhô `+5 mm`, nằm thấp dưới mặt phẳng tia laser của **LiDAR LD14** `~2.5 cm`, bảo toàn **100% tầm quét 360°**).
+* **Mô hình 3D URDF 2 Tầng Không Tay Máy Chuẩn Số Đo Thực Tế (`robot_core.xacro`):**
+  * **Tầng 1:** `30 × 24 × 2 cm` (`z: 8.0 → 10.0 cm`) · **4 trụ chống:** cao `8.0 cm` · **Tầng 2:** `20 × 24 × 3.0 cm` (`z: 18.0 → 21.0 cm`, lùi sát đuôi xe `x: -15.0 → +5.0 cm`, đặt LiDAR `LD14` tại `x = -1.0 cm`).
+  * **Cụm Camera cột sau:** Cột vuông `2.0 × 2.0 × 30.0 cm` ốp sát mặt sau Tầng 2 (`x: -17.0 → -15.0 cm`, `z: 18.0 → 48.0 cm`), đế chữ nhật `6.0 × 5.5 × 1.4 cm` (`z: 48.0 → 49.4 cm`) và thân **Orbbec Astra Pro (`16.5 × 4.0 × 3.0 cm`)** đặt ngửa xuôi chiều **song song mặt đất (`pitch = 0.0°`)** với tâm quang học RGB tại `(x = -0.113 m, y = +0.0125 m, z = 0.511 m)` trong `base_link`; đi kèm bộ lọc che phản xạ cột sau (`±12°`, `r < 0.24 m`) trong `lidar_scan_filter.py`.
 * **Nhận diện & Bám theo Khối Hộp Màu bằng AI (`custom_object_follower.launch.py`):**
-  * Mô hình tự huấn luyện **`custom_objects.onnx` (`YOLO11n`, `mAP@0.5 = 99.29%`)** nhận diện 4 loại hộp màu (`hop_do`, `hop_vang`, `hop_xanh_la`, `hop_xanh_bien`) kết hợp phân tích đặc trưng không gian HSV 64 chiều.
-  * Hỗ trợ **Click chuột khóa mục tiêu (`Click-Lock`)**, **tự động bắt hộp chuyển động (`AutoMotion`)** và lọc theo màu sắc (`F`).
-  * Điều khiển bám mục tiêu đa hướng 3 bậc tự do `(vx, vy, wz)` kèm **Khiên an toàn LiDAR 360°** chống va chạm.
-* **Firmware ESP32 Thời gian thực (`40 Hz`) + Khử trôi IMU ZUPT + EKF + SLAM/Nav2 MPPI Omni.**
+  * Kèm sẵn mô hình tự huấn luyện **`custom_objects.onnx` (`YOLO11n`, `mAP@0.5 = 99.29%`)** nhận diện 4 loại hộp màu (`hop_do`, `hop_vang`, `hop_xanh_la`, `hop_xanh_bien`), phân tích đặc trưng HSV 64 chiều & tự hiệu chuẩn tỉ lệ monocular khi ra ngoài dải Depth.
+  * Tương tác trực tiếp trên cửa sổ HUD: **Click chuột khóa mục tiêu (`Click-Lock`)**, **tự bắt hộp gần nhất (`A`)**, **tự động bắt hộp chuyển động (`M`)**, lọc theo màu (`F`), mở khóa (`U`), thoát (`Q`/`ESC`).
+  * **3 chế độ điều khiển bám mục tiêu đa hướng 3 bậc tự do `(vx, vy, wz)`** (kẹp trần vận tốc từng bánh `<= 0.24 m/s` chống trượt con lăn Mecanum 45°):
+    * `controller_mode:=dwb` *(mặc định)*: Bộ điều khiển **3-DOF Holonomic Dynamic Window (`HolonomicDWBController`)** kết hợp dẫn đường **Rolling-Grid Inflated A\***, **Gaze-Lock**, **Bộ nhớ Odometry 18s xuyên che khuất** và **Khiên an toàn LiDAR 360°**.
+    * `controller_mode:=nav2_dwb`: Cầu nối Action `NavigateToPose` điều khiển trực tiếp qua Nav2 C++ `dwb_core::DWBLocalPlanner` (`config/nav2_params_dwb.yaml`).
+    * `controller_mode:=astar_pid`: Bộ bám đường dẫn Inflated A\* + PID đa hướng nhẹ.
+  * Tự động khám phá IP Raspberry Pi 5 & cấu hình **26-port Unicast FastDDS** xuyên Wi-Fi / Hotspot điện thoại (`_fastdds_unicast.py`) + stream **RGB JPEG + Depth 16-bit PNG không mất dữ liệu** (`pi5_astra_stream.launch.py`).
 
 ---
 
-## 🚀 Hướng dẫn Khởi chạy Nhanh
+## 🛠️ 1. Cài đặt trên máy mới (Ubuntu 24.04 + ROS 2 Jazzy)
 
-### 1. Xem mô hình 3D URDF trên RViz2
 ```bash
-cd ~/mecanum_box_follower_ws
+# 1. Cài đặt các gói ROS 2 Jazzy & thư viện chạy ONNX / OpenCV
+sudo apt update
+sudo apt install -y \
+  ros-jazzy-desktop \
+  ros-jazzy-xacro \
+  ros-jazzy-joint-state-publisher-gui \
+  ros-jazzy-ros-gz \
+  ros-jazzy-gz-ros2-control \
+  ros-jazzy-ros2-control \
+  ros-jazzy-ros2-controllers \
+  ros-jazzy-mecanum-drive-controller \
+  ros-jazzy-twist-stamper \
+  ros-jazzy-robot-localization \
+  ros-jazzy-slam-toolbox \
+  ros-jazzy-navigation2 \
+  ros-jazzy-nav2-bringup \
+  python3-opencv python3-numpy python3-yaml python3-pytest
+
+pip3 install --break-system-packages onnxruntime
+
+# 2. Clone kho mã nguồn & biên dịch gói chính mecanum_description
+git clone https://github.com/htkt28/mecanum_sim_follow.git ~/mecanum_sim_follow
+cd ~/mecanum_sim_follow
+source /opt/ros/jazzy/setup.bash
+rosdep install --from-paths src/mecanum_description --ignore-src -r -y
 colcon build --packages-select mecanum_description
 source install/setup.bash
+```
+
+*(Ghi chú: Trên Laptop nhận luồng ảnh từ xa qua Wi-Fi hoặc dùng Webcam/Gazebo chỉ cần biên dịch `--packages-select mecanum_description` như trên. Trên Raspberry Pi 5 cắm trực tiếp USB Astra Pro mới cần biên dịch thêm gói driver `src/ros2_astra_camera`.)*
+
+---
+
+## 🚀 2. Hướng dẫn Khởi chạy các Chế độ
+
+### A. Xem mô hình 3D URDF (2 tầng không tay máy + cột sau 30 cm + cam ngang 0°) trên RViz2
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/mecanum_sim_follow/install/setup.bash
 ros2 launch mecanum_description display.launch.py
 ```
 
-### 2. Chạy Phần cứng thực & Bám Hộp Màu AI (`Pi 5` + `Laptop`)
-* **Trên Raspberry Pi 5:**
+### B. Chạy Mô phỏng Vật lý Gazebo Harmonic + SLAM / Nav2
+* **Terminal 1 — Mở thế giới vật cản Gazebo Harmonic + EKF + Mecanum Controller:**
   ```bash
+  source /opt/ros/jazzy/setup.bash
+  source ~/mecanum_sim_follow/install/setup.bash
+  ros2 launch mecanum_description gazebo.launch.py
+  ```
+* **Terminal 2 — Chạy SLAM + Tự hành đa hướng Nav2 trên RViz2:**
+  ```bash
+  source /opt/ros/jazzy/setup.bash
+  source ~/mecanum_sim_follow/install/setup.bash
+  ros2 launch mecanum_description navigation.launch.py use_sim_time:=true slam:=true
+  ```
+
+### C. Test nhanh AI Nhận diện Hộp Màu ngay bằng Webcam Laptop (không cần phần cứng Robot)
+```bash
+source /opt/ros/jazzy/setup.bash
+source ~/mecanum_sim_follow/install/setup.bash
+ros2 launch mecanum_description custom_object_follower.launch.py \
+  camera_mode:=webcam enable_follower:=false
+```
+
+### D. Chạy Robot Thực Tế (`Raspberry Pi 5` + `Laptop` cùng mạng Wi-Fi / Hotspot)
+Đặt chung `export ROS_DOMAIN_ID=10` trên cả Pi 5 và Laptop (hệ thống tự động dò IP và mở kênh Unicast FastDDS 26 cổng):
+
+* **Trên Raspberry Pi 5 (Terminal 1 — Phần cứng ESP32 + EKF + LiDAR LD14):**
+  ```bash
+  export ROS_DOMAIN_ID=10
+  source /opt/ros/jazzy/setup.bash
   source ~/mecanum_box_follower_ws/install/setup.bash
   ros2 launch mecanum_description real_robot.launch.py
   ```
-* **Trên Laptop (Nhận diện AI YOLO11n + Điều khiển bám hộp 3-DOF):**
+* **Trên Raspberry Pi 5 (Terminal 2 — Stream RGB nén JPEG + Depth 16-bit PNG):**
   ```bash
+  export ROS_DOMAIN_ID=10
+  source /opt/ros/jazzy/setup.bash
   source ~/mecanum_box_follower_ws/install/setup.bash
-  ros2 launch mecanum_description custom_object_follower.launch.py \
-    camera_mode:=remote_astra use_compressed:=true enable_follower:=true
+  ros2 launch mecanum_description pi5_astra_stream.launch.py
   ```
+* **Trên Laptop (Nhận diện AI YOLO11n + Điều khiển 3-DOF DWB bám hộp màu & né vật cản):**
+  ```bash
+  export ROS_DOMAIN_ID=10
+  source /opt/ros/jazzy/setup.bash
+  source ~/mecanum_sim_follow/install/setup.bash
+  ros2 launch mecanum_description custom_object_follower.launch.py \
+    camera_mode:=remote_astra use_compressed:=true enable_follower:=true controller_mode:=dwb
+  ```
+  *(Có thể đổi `controller_mode:=nav2_dwb launch_nav2_dwb:=true` để chạy qua Nav2 DWB Local Planner, hoặc `controller_mode:=astar_pid`.)*
+
+---
+
+## 🧪 3. Chạy Bộ Kiểm Thử Tự Động (`29/29` Unit & ROS 2 Integration Tests)
+```bash
+cd ~/mecanum_sim_follow
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+ROS_DOMAIN_ID=94 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST pytest src/mecanum_description/test/ -v
+```
 
 ---
 

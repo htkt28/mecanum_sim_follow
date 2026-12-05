@@ -28,6 +28,11 @@ class LidarScanFilter(Node):
         self.declare_parameter('reinforce_thin_legs', True)
         self.declare_parameter('thin_leg_max_dist_m', 1.80)
         self.declare_parameter('thin_leg_bg_jump_m', 0.25)
+        # Che phản xạ sát đuôi xe của cột Camera 2x2cm (0° trong laser_frame = phía sau xe)
+        self.declare_parameter('rear_mast_mask_enable', True)
+        self.declare_parameter('rear_mast_center_deg', 0.0)
+        self.declare_parameter('rear_mast_half_angle_deg', 12.0)
+        self.declare_parameter('rear_mast_max_dist_m', 0.24)
 
         in_topic = self.get_parameter('input_topic').value
         out_topic = self.get_parameter('output_topic').value
@@ -40,13 +45,24 @@ class LidarScanFilter(Node):
 
         self.get_logger().info(
             f'LidarScanFilter active: {in_topic} -> {out_topic} '
-            '(ShadowRemoval + PlanarSmooth + ThinLegGuard)'
+            '(RearMastMask + ShadowRemoval + PlanarSmooth + ThinLegGuard)'
         )
 
+    def _get_param_or(self, name: str, default):
+        """Read parameter value with safe fallback for lightweight unit-test mocks."""
+        try:
+            return self.get_parameter(name).value
+        except Exception:
+            return default
+
     def filter_ranges(
-        self, raw_ranges: np.ndarray, raw_intensities: np.ndarray | None
+        self,
+        raw_ranges: np.ndarray,
+        raw_intensities: np.ndarray | None,
+        angle_min: float | None = None,
+        angle_increment: float | None = None,
     ) -> np.ndarray:
-        """Apply 4-stage vectorized filtering to a single 360-deg LaserScan array."""
+        """Apply 4-stage vectorized filtering + rear camera-mast self-mask to LaserScan."""
         n = raw_ranges.size
         if n < 8:
             return raw_ranges
@@ -60,11 +76,24 @@ class LidarScanFilter(Node):
         reinforce = bool(self.get_parameter('reinforce_thin_legs').value)
         leg_max_d = float(self.get_parameter('thin_leg_max_dist_m').value)
         leg_jump = float(self.get_parameter('thin_leg_bg_jump_m').value)
+        mask_mast = bool(self._get_param_or('rear_mast_mask_enable', True))
+        mast_center_rad = math.radians(float(self._get_param_or('rear_mast_center_deg', 0.0)))
+        mast_half_rad = math.radians(float(self._get_param_or('rear_mast_half_angle_deg', 12.0)))
+        mast_max_d = float(self._get_param_or('rear_mast_max_dist_m', 0.24))
 
         r = raw_ranges.astype(np.float64, copy=True)
 
-        # 1. Cổng lọc cự ly hợp lệ & cường độ phản xạ tối thiểu (loại nhiễu bụi lơ lửng)
+        # 1. Cổng lọc cự ly hợp lệ, che phản xạ cột Camera sau đuôi & lọc cường độ bụi
         valid = np.isfinite(r) & (r >= min_r) & (r <= max_r)
+        if mask_mast and angle_min is not None and angle_increment is not None:
+            angles = float(angle_min) + np.arange(n, dtype=np.float64) * float(angle_increment)
+            ang_diff = np.abs(
+                np.arctan2(
+                    np.sin(angles - mast_center_rad),
+                    np.cos(angles - mast_center_rad),
+                )
+            )
+            valid &= ~((ang_diff <= mast_half_rad) & (r <= mast_max_d))
         has_int = (
             raw_intensities is not None
             and raw_intensities.size == n
@@ -152,7 +181,12 @@ class LidarScanFilter(Node):
             if len(msg.intensities) == len(msg.ranges)
             else None
         )
-        clean_r = self.filter_ranges(raw_r, raw_i)
+        clean_r = self.filter_ranges(
+            raw_r,
+            raw_i,
+            angle_min=float(msg.angle_min),
+            angle_increment=float(msg.angle_increment),
+        )
 
         out = LaserScan()
         out.header = msg.header

@@ -13,6 +13,84 @@ from rclpy.node import Node
 from sensor_msgs.msg import Imu, JointState
 
 
+def clamp(val: float, low: float, high: float) -> float:
+    """Clamp value into [low, high]."""
+    return max(low, min(high, val))
+
+
+def wrap_angle(angle: float) -> float:
+    """Normalize planar angle in radians into [-pi, pi]."""
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def slew_limit(
+    target: float, prev: float, max_acc: float, max_dec: float, dt: float
+) -> float:
+    """Apply sign-symmetric accel/decel rate limit with exact zero-crossing split."""
+    if dt <= 0.0:
+        return prev
+    if prev != 0.0 and (target * prev) < 0.0:
+        t_zero = abs(prev) / max(1e-4, max_dec)
+        if t_zero >= dt:
+            return prev + (-max_dec * dt if prev > 0.0 else max_dec * dt)
+        step_acc = max_acc * (dt - t_zero)
+        return clamp(target, -step_acc, step_acc)
+    rate = max_acc if abs(target) > abs(prev) else max_dec
+    max_step = max(0.0, rate * dt)
+    return prev + clamp(target - prev, -max_step, max_step)
+
+
+def clamp_holonomic_twist(
+    vx: float,
+    vy: float,
+    wz: float,
+    max_vx: float,
+    max_vy: float,
+    max_wz: float,
+    max_wheel_speed: float,
+    lx_plus_ly: float = 0.275,
+) -> tuple[float, float, float]:
+    """Clamp body twist and scale proportionally so no Mecanum wheel exceeds max_wheel_speed."""
+    vx = clamp(vx, -max_vx, max_vx)
+    vy = clamp(vy, -max_vy, max_vy)
+    wz = clamp(wz, -max_wz, max_wz)
+    peak = abs(vx) + abs(vy) + lx_plus_ly * abs(wz)
+    if peak > max_wheel_speed and peak > 1e-6:
+        sc = max_wheel_speed / peak
+        vx, vy, wz = vx * sc, vy * sc, wz * sc
+    return vx, vy, wz
+
+
+def integrate_mecanum_wheel_delta(
+    x: float,
+    y: float,
+    yaw: float,
+    d_fl: float,
+    d_fr: float,
+    d_rl: float,
+    d_rr: float,
+    wheel_radius: float = 0.0485,
+    lx_plus_ly: float = 0.275,
+) -> tuple[float, float, float]:
+    """Integrate 2D odometry pose from incremental Mecanum wheel angles (radians) via RK2."""
+    ds_fl = d_fl * wheel_radius
+    ds_fr = d_fr * wheel_radius
+    ds_rl = d_rl * wheel_radius
+    ds_rr = d_rr * wheel_radius
+
+    dx_b = 0.25 * (ds_fl + ds_fr + ds_rl + ds_rr)
+    dy_b = 0.25 * (-ds_fl + ds_fr + ds_rl - ds_rr)
+    d_yaw = (-ds_fl + ds_fr - ds_rl + ds_rr) / (4.0 * lx_plus_ly)
+
+    yaw_mid = yaw + 0.5 * d_yaw
+    cos_y = math.cos(yaw_mid)
+    sin_y = math.sin(yaw_mid)
+    new_x = x + (dx_b * cos_y - dy_b * sin_y)
+    new_y = y + (dx_b * sin_y + dy_b * cos_y)
+    new_yaw = wrap_angle(yaw + d_yaw)
+    return new_x, new_y, new_yaw
+
+
 def yaw_to_quaternion(yaw: float) -> Quaternion:
     """Convert planar yaw angle (radians) into a ROS geometry_msgs/Quaternion."""
     q = Quaternion()
@@ -35,7 +113,19 @@ class Esp32MecanumBridge(Node):
         self.declare_parameter('odom_frame_id', 'odom')
         self.declare_parameter('base_frame_id', 'base_link')
         self.declare_parameter('imu_frame_id', 'imu_link')
-        self.declare_parameter('cmd_timeout_sec', 1.5)
+        self.declare_parameter('cmd_timeout_sec', 0.45)
+        self.declare_parameter('max_vx', 0.22)
+        self.declare_parameter('max_vy', 0.18)
+        self.declare_parameter('max_wz', 0.55)
+        self.declare_parameter('max_wheel_speed', 0.28)
+        self.declare_parameter('max_accel_xy', 0.40)
+        self.declare_parameter('max_decel_xy', 0.56)
+        self.declare_parameter('max_accel_y_ratio', 0.85)
+        self.declare_parameter('max_accel_wz', 1.00)
+        self.declare_parameter('max_decel_wz', 1.40)
+        self.declare_parameter('wheel_radius', 0.0485)
+        self.declare_parameter('lx_plus_ly', 0.275)
+        self.declare_parameter('zupt_max_gyro_rad_s', 0.08)
 
         self.port_name = self.get_parameter('serial_port').get_parameter_value().string_value
         self.baudrate = self.get_parameter('baudrate').get_parameter_value().integer_value
@@ -60,10 +150,13 @@ class Esp32MecanumBridge(Node):
         self.yaw_imu = 0.0
         self.gyro_bias_z = 0.0
         self.bias_samples = 0
-        self.last_odom_time = None
+        self.last_odom_time: float | None = None
+        self.prev_wheel_pos: tuple[float, float, float, float] | None = None
 
         self.latest_cmd = (0.0, 0.0, 0.0)
+        self.sent_cmd = (0.0, 0.0, 0.0)
         self.last_cmd_msg_time = 0.0
+        self.last_ramp_time = time.monotonic()
         self.cmd_active = False
 
         self.wheel_joints = [
@@ -138,28 +231,92 @@ class Esp32MecanumBridge(Node):
             self.get_logger().error(f'ESP32 serial write error: {exc}')
             self._close_fd()
 
+    def _clamp_anti_slip(self, vx: float, vy: float, wz: float) -> tuple[float, float, float]:
+        """Clamp body twist and scale proportionally so no Mecanum wheel slips."""
+        return clamp_holonomic_twist(
+            vx,
+            vy,
+            wz,
+            max_vx=float(self.get_parameter('max_vx').value),
+            max_vy=float(self.get_parameter('max_vy').value),
+            max_wz=float(self.get_parameter('max_wz').value),
+            max_wheel_speed=float(self.get_parameter('max_wheel_speed').value),
+            lx_plus_ly=float(self.get_parameter('lx_plus_ly').value),
+        )
+
+    def _step_ramped_cmd(
+        self, target: tuple[float, float, float], now: float
+    ) -> tuple[float, float, float]:
+        """Apply sign-symmetric slew-rate acceleration limit before sending V,vx,vy,wz."""
+        dt = clamp(now - self.last_ramp_time, 0.0, 0.15)
+        self.last_ramp_time = now
+        if dt <= 0.0:
+            return self.sent_cmd
+
+        acc_x = float(self.get_parameter('max_accel_xy').value)
+        dec_xy = float(self.get_parameter('max_decel_xy').value)
+        acc_y = acc_x * float(self.get_parameter('max_accel_y_ratio').value)
+        acc_wz = float(self.get_parameter('max_accel_wz').value)
+        dec_wz = float(self.get_parameter('max_decel_wz').value)
+
+        pvx, pvy, pwz = self.sent_cmd
+        tvx, tvy, twz = target
+        nvx = slew_limit(tvx, pvx, acc_x, dec_xy, dt)
+        nvy = slew_limit(tvy, pvy, acc_y, dec_xy, dt)
+        nwz = slew_limit(twz, pwz, acc_wz, dec_wz, dt)
+        if abs(tvx) < 1e-4 and abs(nvx) < 0.006:
+            nvx = 0.0
+        if abs(tvy) < 1e-4 and abs(nvy) < 0.006:
+            nvy = 0.0
+        if abs(twz) < 1e-4 and abs(nwz) < 0.008:
+            nwz = 0.0
+        self.sent_cmd = (nvx, nvy, nwz)
+        return self.sent_cmd
+
     def cmd_vel_callback(self, msg: Twist) -> None:
-        """Forward incoming /cmd_vel Twist immediately to ESP32."""
-        vx = float(msg.linear.x)
-        vy = float(msg.linear.y)
-        wz = float(msg.angular.z)
+        """Clamp incoming /cmd_vel Twist with anti-slip limits and send ramped update."""
+        vx, vy, wz = self._clamp_anti_slip(
+            float(msg.linear.x), float(msg.linear.y), float(msg.angular.z)
+        )
+        now = time.monotonic()
         self.latest_cmd = (vx, vy, wz)
-        self.last_cmd_msg_time = time.monotonic()
-        self.cmd_active = (abs(vx) > 1e-4 or abs(vy) > 1e-4 or abs(wz) > 1e-4)
-        self.write_line(f'V,{vx:.3f},{vy:.3f},{wz:.3f}\n')
+        self.last_cmd_msg_time = now
+        rvx, rvy, rwz = self._step_ramped_cmd(self.latest_cmd, now)
+        self.cmd_active = (
+            abs(vx) > 1e-4
+            or abs(vy) > 1e-4
+            or abs(wz) > 1e-4
+            or abs(rvx) > 1e-4
+            or abs(rvy) > 1e-4
+            or abs(rwz) > 1e-4
+        )
+        self.write_line(f'V,{rvx:.3f},{rvy:.3f},{rwz:.3f}\n')
 
     def send_cmd_keepalive(self) -> None:
-        """Stop motors cleanly if /cmd_vel times out."""
+        """Ramp and refresh /cmd_vel at 20Hz or decelerate cleanly on timeout."""
         if not self.cmd_active:
+            self.last_ramp_time = time.monotonic()
             return
-        elapsed = time.monotonic() - self.last_cmd_msg_time
+        now = time.monotonic()
+        elapsed = now - self.last_cmd_msg_time
         if elapsed > self.cmd_timeout:
             self.latest_cmd = (0.0, 0.0, 0.0)
-            self.cmd_active = False
-            self.write_line('V,0.000,0.000,0.000\n')
+            rvx, rvy, rwz = self._step_ramped_cmd((0.0, 0.0, 0.0), now)
+            self.write_line(f'V,{rvx:.3f},{rvy:.3f},{rwz:.3f}\n')
+            if abs(rvx) < 1e-4 and abs(rvy) < 1e-4 and abs(rwz) < 1e-4:
+                self.cmd_active = False
         else:
-            vx, vy, wz = self.latest_cmd
-            self.write_line(f'V,{vx:.3f},{vy:.3f},{wz:.3f}\n')
+            rvx, rvy, rwz = self._step_ramped_cmd(self.latest_cmd, now)
+            self.write_line(f'V,{rvx:.3f},{rvy:.3f},{rwz:.3f}\n')
+            if (
+                abs(self.latest_cmd[0]) < 1e-4
+                and abs(self.latest_cmd[1]) < 1e-4
+                and abs(self.latest_cmd[2]) < 1e-4
+                and abs(rvx) < 1e-4
+                and abs(rvy) < 1e-4
+                and abs(rwz) < 1e-4
+            ):
+                self.cmd_active = False
 
     def read_serial_loop(self) -> None:
         """Read and parse all pending telemetry lines from the ESP32."""
@@ -182,13 +339,55 @@ class Esp32MecanumBridge(Node):
             self._close_fd()
             return
 
+        pending_lines: list[str] = []
         while b'\n' in self.rx_buf:
             raw, self.rx_buf = self.rx_buf.split(b'\n', 1)
             line = raw.decode('ascii', errors='ignore').strip()
             if line:
-                self.handle_line(line)
+                pending_lines.append(line)
 
-    def handle_line(self, line: str) -> None:
+        if not pending_lines:
+            return
+
+        now_mono = time.monotonic()
+        parsed_entries: list[tuple[str, list[float] | None]] = [
+            (ln, self._parse_telemetry(ln)) for ln in pending_lines
+        ]
+        n_data = sum(1 for _, vals in parsed_entries if vals is not None)
+        dt_per_frame: float | None = None
+        if n_data > 0:
+            if self.last_odom_time is not None:
+                dt_total = clamp(now_mono - self.last_odom_time, 0.0, 0.25)
+                dt_per_frame = dt_total / float(n_data)
+            else:
+                dt_per_frame = 0.0
+            self.last_odom_time = now_mono
+
+        for line, vals in parsed_entries:
+            self.handle_line(line, dt_override=dt_per_frame, parsed_vals=vals)
+
+    @staticmethod
+    def _parse_telemetry(line: str) -> list[float] | None:
+        """Parse D,vx,vy,wz,yaw,gz,ax,ay,az,fl,fr,rl,rr into 12 finite floats or None."""
+        if not line.startswith('D,'):
+            return None
+        parts = line.split(',')
+        if len(parts) != 13:
+            return None
+        try:
+            vals = [float(x) for x in parts[1:]]
+        except ValueError:
+            return None
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        return vals
+
+    def handle_line(
+        self,
+        line: str,
+        dt_override: float | None = None,
+        parsed_vals: list[float] | None = None,
+    ) -> None:
         """Parse a telemetry frame D,vx,vy,wz,yaw,gz,ax,ay,az,fl,fr,rl,rr."""
         if line.startswith('#'):
             self.get_logger().info(f'ESP32: {line}')
@@ -200,18 +399,12 @@ class Esp32MecanumBridge(Node):
                 self.gyro_bias_z = 0.0
                 self.bias_samples = 0
                 self.last_odom_time = None
+                self.prev_wheel_pos = None
                 self.write_line('R\n')
             return
-        if not line.startswith('D,'):
-            return
 
-        parts = line.split(',')
-        if len(parts) != 13:
-            return
-
-        try:
-            vals = [float(x) for x in parts[1:]]
-        except ValueError:
+        vals = parsed_vals if parsed_vals is not None else self._parse_telemetry(line)
+        if vals is None:
             return
 
         vx, vy, wz = vals[0], vals[1], vals[2]
@@ -220,19 +413,42 @@ class Esp32MecanumBridge(Node):
         pos_fl, pos_fr, pos_rl, pos_rr = vals[8], vals[9], vals[10], vals[11]
 
         now_msg = self.get_clock().now().to_msg()
-        now_mono = time.monotonic()
+        if dt_override is not None:
+            dt = max(0.0, min(0.25, float(dt_override)))
+        else:
+            now_mono = time.monotonic()
+            dt = 0.0
+            if self.last_odom_time is not None:
+                dt = max(0.0, min(0.25, now_mono - self.last_odom_time))
+            self.last_odom_time = now_mono
 
-        dt = 0.0
-        if self.last_odom_time is not None:
-            dt = max(0.0, min(0.2, now_mono - self.last_odom_time))
-            cos_y = math.cos(self.yaw_odom)
-            sin_y = math.sin(self.yaw_odom)
-            self.x += (vx * cos_y - vy * sin_y) * dt
-            self.y += (vx * sin_y + vy * cos_y) * dt
-            self.yaw_odom += wz * dt
-        self.last_odom_time = now_mono
+        # Tích phân Odometry từ biến thiên góc encoder (miễn nhiễm jitter serial/EMA)
+        cur_wheel_pos = (pos_fl, pos_fr, pos_rl, pos_rr)
+        if self.prev_wheel_pos is not None:
+            d_fl = pos_fl - self.prev_wheel_pos[0]
+            d_fr = pos_fr - self.prev_wheel_pos[1]
+            d_rl = pos_rl - self.prev_wheel_pos[2]
+            d_rr = pos_rr - self.prev_wheel_pos[3]
+            if max(abs(d_fl), abs(d_fr), abs(d_rl), abs(d_rr)) < 3.0:
+                self.x, self.y, self.yaw_odom = integrate_mecanum_wheel_delta(
+                    self.x,
+                    self.y,
+                    self.yaw_odom,
+                    d_fl,
+                    d_fr,
+                    d_rl,
+                    d_rr,
+                    wheel_radius=float(self.get_parameter('wheel_radius').value),
+                    lx_plus_ly=float(self.get_parameter('lx_plus_ly').value),
+                )
+            else:
+                self.get_logger().warn(
+                    'Large encoder jump (possible ESP32 reset) -> resyncing wheel baseline'
+                )
+        self.prev_wheel_pos = cur_wheel_pos
 
         # Thuật toán ZUPT (Zero-Velocity Update) khử trôi Gyro MPU6050 khi xe đứng yên
+        zupt_max_gz = float(self.get_parameter('zupt_max_gyro_rad_s').value)
         wheels_stationary = (
             not self.cmd_active
             and abs(vx) < 0.002
@@ -245,14 +461,14 @@ class Esp32MecanumBridge(Node):
             ) / (self.bias_samples + 1)
             self.bias_samples += 1
             gz_clean = 0.0
-        elif wheels_stationary and abs(gz_rad_s - self.gyro_bias_z) < 0.35:
+        elif wheels_stationary and abs(gz_rad_s - self.gyro_bias_z) < zupt_max_gz:
             self.gyro_bias_z = 0.95 * self.gyro_bias_z + 0.05 * gz_rad_s
             gz_clean = 0.0
         else:
             gz_clean = gz_rad_s - self.gyro_bias_z
             if abs(gz_clean) < 0.008:
                 gz_clean = 0.0
-            self.yaw_imu += gz_clean * dt
+            self.yaw_imu = wrap_angle(self.yaw_imu + gz_clean * dt)
 
         odom = Odometry()
         odom.header.stamp = now_msg

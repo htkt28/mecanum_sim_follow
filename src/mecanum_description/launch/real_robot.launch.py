@@ -2,6 +2,7 @@
 
 import glob
 import os
+import sys
 import termios
 import time
 
@@ -12,6 +13,9 @@ from launch.conditions import IfCondition, UnlessCondition
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _fastdds_unicast import setup_fastdds_wifi_unicast  # noqa: E402, I100
 
 
 def detect_usb_ports(lidar_arg: str, esp32_arg: str):
@@ -162,7 +166,7 @@ def launch_setup(context, *args, **kwargs):
         condition=IfCondition(use_ekf),
     )
 
-    return [
+    return list(setup_fastdds_wifi_unicast()) + [
         log_ports,
         node_robot_state_publisher,
         node_joint_state_publisher,
