@@ -745,10 +745,10 @@ class AstraYoloObjectTracker(Node):
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         kern = np.ones((3, 3), dtype=np.uint8)
         specs = [
-            (0, [((0, 95, 55), (10, 255, 255)), ((166, 95, 55), (179, 255, 255))]),
-            (1, [((16, 95, 70), (35, 255, 255))]),
-            (2, [((38, 80, 50), (86, 255, 255))]),
-            (3, [((94, 95, 50), (134, 255, 255))]),
+            (0, [((0, 125, 65), (10, 255, 255)), ((166, 125, 65), (179, 255, 255))]),
+            (1, [((17, 138, 95), (34, 255, 255))]),
+            (2, [((38, 110, 55), (85, 255, 255))]),
+            (3, [((95, 120, 60), (133, 255, 255))]),
         ]
         added: list[tuple[np.ndarray, int, float]] = []
         for cls_id, ranges in specs:
@@ -762,9 +762,11 @@ class AstraYoloObjectTracker(Node):
             cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for cnt in cnts:
                 area = float(cv2.contourArea(cnt))
-                if not (150.0 <= area <= 28000.0):
+                if not (160.0 <= area <= 28000.0):
                     continue
                 bx, by, bw, bh = cv2.boundingRect(cnt)
+                if (by + bh) < 130:
+                    continue
                 clipped = (bx <= 4) or (bx + bw >= 635) or (by <= 4) or (by + bh >= 475)
                 if not clipped and (bw < 13 or bh < 13):
                     continue
