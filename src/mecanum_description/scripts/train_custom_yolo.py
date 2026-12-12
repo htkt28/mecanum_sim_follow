@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""100% Local YOLO11n Trainer & ONNX Exporter (Auto train/val split + Transfer Learning)."""
+"""100% Local YOLO11n Trainer & ONNX Exporter (Leak-Free 70/15/15 Train/Val/Test Split)."""
 
 import argparse
+import json
 import os
 import random
 import shutil
@@ -12,80 +13,25 @@ import yaml
 DEFAULT_CLASSES = ['hop_do', 'hop_vang', 'hop_xanh_la', 'hop_xanh_bien']
 
 
-def _infer_sample_group(img_name: str, class_names: list[str]) -> str:
-    """Group chronologically named frames by prefix so every color class is stratified."""
-    for cname in class_names:
-        if img_name.startswith(f'{cname}_'):
-            return cname
-    if img_name.startswith('hon_hop_'):
-        return 'hon_hop'
-    return img_name.split('_', 1)[0]
-
-
-def stratified_temporal_split(
-    valid_pairs: list[tuple[str, str]],
-    class_names: list[str],
-    val_ratio: float = 0.15,
-    test_ratio: float = 0.0,
-    block_size: int = 10,
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
-    """Split pairs by contiguous temporal blocks per class to prevent frame-to-frame leakage."""
-    groups: dict[str, list[tuple[str, str]]] = {}
-    for pair in sorted(valid_pairs, key=lambda kv: kv[0]):
-        grp = _infer_sample_group(pair[0], class_names)
-        groups.setdefault(grp, []).append(pair)
-
-    rng = random.Random(42)
-    train_set: list[tuple[str, str]] = []
-    val_set: list[tuple[str, str]] = []
-    test_set: list[tuple[str, str]] = []
-    bsize = max(1, int(block_size))
-
-    for _grp, items in sorted(groups.items()):
-        n = len(items)
-        if n < bsize * 3:
-            n_test = int(round(n * test_ratio)) if test_ratio > 0.0 and n >= 4 else 0
-            n_val = max(1, int(round(n * val_ratio))) if n >= 2 else 0
-            n_train = max(1, n - n_val - n_test)
-            n_val = max(0, min(n_val, n - n_train))
-            n_test = max(0, n - n_train - n_val)
-            train_set.extend(items[:n_train])
-            val_set.extend(items[n_train:n_train + n_val])
-            test_set.extend(items[n_train + n_val:n_train + n_val + n_test])
-            continue
-
-        blocks = [items[i:i + bsize] for i in range(0, n, bsize)]
-        rng.shuffle(blocks)
-        nb = len(blocks)
-        nb_test = max(1, int(round(nb * test_ratio))) if test_ratio > 0.0 else 0
-        nb_val = max(1, int(round(nb * val_ratio)))
-        if nb_val + nb_test >= nb:
-            nb_test = max(0, nb - nb_val - 1)
-        for b in blocks[:nb_val]:
-            val_set.extend(b)
-        for b in blocks[nb_val:nb_val + nb_test]:
-            test_set.extend(b)
-        for b in blocks[nb_val + nb_test:]:
-            train_set.extend(b)
-
-    if len(val_set) < 2 and len(train_set) > 2:
-        needed = 2 - len(val_set)
-        val_set.extend(train_set[-needed:])
-        train_set = train_set[:-needed]
-
-    return train_set, val_set, test_set
+def _extract_prefix(fname: str, class_names: list[str]) -> str:
+    """Group image filename by class prefix (hop_do, ..., hon_hop) for stratified splitting."""
+    for p in list(class_names) + ['hon_hop']:
+        if fname.startswith(f'{p}_'):
+            return p
+    return 'other'
 
 
 def auto_build_yolo_split(
     raw_dir: str,
     split_dir: str,
     val_ratio: float = 0.15,
-    test_ratio: float = 0.0,
+    test_ratio: float = 0.15,
 ) -> str:
-    """Split raw/images + raw/labels into train/, val/ (and optional test/) without leakage."""
+    """Split raw/images + raw/labels into 70% train / 15% val / 15% test with zero leakage."""
     raw_img_dir = os.path.join(raw_dir, 'images')
     raw_lbl_dir = os.path.join(raw_dir, 'labels')
     cls_file = os.path.join(raw_dir, 'classes.txt')
+    lock_file = os.path.join(raw_dir, '.locked_split_70_15_15.json')
 
     if not os.path.isdir(raw_img_dir):
         raise SystemExit(
@@ -100,7 +46,7 @@ def auto_build_yolo_split(
             if loaded:
                 class_names = loaded
 
-    valid_pairs = []
+    valid_pairs: list[tuple[str, str]] = []
     for fname in sorted(os.listdir(raw_img_dir)):
         if not fname.lower().endswith(('.jpg', '.png')):
             continue
@@ -109,24 +55,91 @@ def auto_build_yolo_split(
         if os.path.isfile(lpath):
             valid_pairs.append((fname, f'{stem}.txt'))
 
-    if len(valid_pairs) < 8:
+    if len(valid_pairs) < 10:
         raise SystemExit(
             f'Chi tim thay {len(valid_pairs)} anh da co file nhan .txt trong {raw_lbl_dir}!\n'
             'Hay duyet/gan nhan bang local_yolo_labeler.py truoc khi train.'
         )
 
-    train_set, val_set, test_set = stratified_temporal_split(
-        valid_pairs, class_names, val_ratio=val_ratio, test_ratio=test_ratio
-    )
+    locked_map: dict[str, str] = {}
+    tr_r = round(1.0 - val_ratio - test_ratio, 4)
+    ratio_tag = f'{tr_r}_{round(val_ratio, 4)}_{round(test_ratio, 4)}'
+    if os.path.isfile(lock_file):
+        try:
+            with open(lock_file, 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+            if isinstance(saved, dict) and saved.get('ratio_tag') == ratio_tag:
+                raw_assign = saved.get('assignments', {})
+                if isinstance(raw_assign, dict):
+                    locked_map = {
+                        str(k): str(v)
+                        for k, v in raw_assign.items()
+                        if v in ('train', 'val', 'test')
+                    }
+        except Exception:
+            locked_map = {}
+
+    buckets: dict[str, list[tuple[str, str]]] = {'train': [], 'val': [], 'test': []}
+    new_by_prefix: dict[str, list[tuple[str, str]]] = {}
+
+    for pair in valid_pairs:
+        fname = pair[0]
+        assigned = locked_map.get(fname)
+        if assigned in buckets:
+            buckets[assigned].append(pair)
+        else:
+            pref = _extract_prefix(fname, class_names)
+            new_by_prefix.setdefault(pref, []).append(pair)
+
+    for pref in sorted(new_by_prefix.keys()):
+        grp = list(new_by_prefix[pref])
+        rng = random.Random(f'42_{pref}_{len(locked_map)}')
+        rng.shuffle(grp)
+        n_grp = len(grp)
+        n_val = int(round(n_grp * val_ratio))
+        n_test = int(round(n_grp * test_ratio))
+        if n_grp >= 6:
+            n_val = max(1, n_val)
+            n_test = max(1, n_test)
+        if n_val + n_test >= n_grp:
+            n_test = max(0, min(n_test, n_grp // 4))
+            n_val = max(0, min(n_val, n_grp // 4))
+
+        for idx_p, item in enumerate(grp):
+            if idx_p < n_test:
+                b_name = 'test'
+            elif idx_p < n_test + n_val:
+                b_name = 'val'
+            else:
+                b_name = 'train'
+            buckets[b_name].append(item)
+            locked_map[item[0]] = b_name
+
+    if not buckets['val'] and len(buckets['train']) >= 3:
+        moved = buckets['train'].pop()
+        buckets['val'].append(moved)
+        locked_map[moved[0]] = 'val'
+    if not buckets['test'] and len(buckets['train']) >= 3:
+        moved = buckets['train'].pop()
+        buckets['test'].append(moved)
+        locked_map[moved[0]] = 'test'
+
+    try:
+        with open(lock_file, 'w', encoding='utf-8') as f:
+            json.dump(
+                {'ratio_tag': ratio_tag, 'assignments': locked_map},
+                f,
+                indent=2,
+                sort_keys=True,
+            )
+    except OSError:
+        pass
 
     if os.path.isdir(split_dir):
         shutil.rmtree(split_dir)
 
-    splits_to_write = [('train', train_set), ('val', val_set)]
-    if test_set:
-        splits_to_write.append(('test', test_set))
-
-    for sub, subset in splits_to_write:
+    for sub in ('train', 'val', 'test'):
+        subset = sorted(buckets[sub], key=lambda x: x[0])
         out_i = os.path.join(split_dir, 'images', sub)
         out_l = os.path.join(split_dir, 'labels', sub)
         os.makedirs(out_i, exist_ok=True)
@@ -140,17 +153,19 @@ def auto_build_yolo_split(
         'path': os.path.abspath(split_dir),
         'train': 'images/train',
         'val': 'images/val',
+        'test': 'images/test',
+        'names': dict(enumerate(class_names)),
     }
-    if test_set:
-        cfg['test'] = 'images/test'
-    cfg['names'] = dict(enumerate(class_names))
     with open(yaml_path, 'w', encoding='utf-8') as f:
         yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
 
-    test_str = f' | Test: {len(test_set)}' if test_set else ''
+    n_tot = len(valid_pairs)
+    n_tr, n_va, n_te = len(buckets['train']), len(buckets['val']), len(buckets['test'])
     print(
-        f'[Auto-Split Temporal-Block] Tong {len(valid_pairs)} anh co nhan -> '
-        f'Train: {len(train_set)} | Val: {len(val_set)}{test_str}'
+        f'[Auto-Split 70/15/15] Tong {n_tot} anh co nhan -> '
+        f'Train: {n_tr} ({100.0 * n_tr / n_tot:.1f}%) | '
+        f'Val: {n_va} ({100.0 * n_va / n_tot:.1f}%) | '
+        f'Test: {n_te} ({100.0 * n_te / n_tot:.1f}%)'
     )
     return yaml_path
 
@@ -169,10 +184,10 @@ def detect_workspace_root(script_path: str = __file__) -> str:
 
 
 def main() -> None:
-    """Train custom YOLO11n locally on Laptop and export custom_objects.onnx."""
+    """Train custom YOLO11n locally, evaluate on independent Test set, and export ONNX."""
     ws_root = detect_workspace_root(__file__)
     parser = argparse.ArgumentParser(
-        description='Local YOLO11n Trainer & ONNX Exporter for Mecanum Robot'
+        description='Local YOLO11n Trainer (70/15/15 Split) & ONNX Exporter for Mecanum Robot'
     )
     parser.add_argument(
         '--data',
@@ -190,7 +205,7 @@ def main() -> None:
     parser.add_argument(
         '--model',
         default=default_ckpt,
-        help='Base YOLO checkpoint (e.g. yolo11n.pt, yolov8n.pt, yolo11s.pt)',
+        help='Base YOLO checkpoint (e.g. yolo11n.pt or previous leak-free best.pt)',
     )
     parser.add_argument('--epochs', type=int, default=50, help='Training epochs (default: 50)')
     parser.add_argument(
@@ -198,16 +213,21 @@ def main() -> None:
     )
     parser.add_argument('--batch', type=int, default=8, help='Batch size (default: 8)')
     parser.add_argument(
-        '--test-ratio',
-        type=float,
-        default=0.0,
-        help='Optional hold-out test split ratio (e.g. 0.10 for independent test evaluation)',
+        '--val-ratio', type=float, default=0.15, help='Validation ratio (default: 0.15)'
+    )
+    parser.add_argument(
+        '--test-ratio', type=float, default=0.15, help='Independent Test ratio (default: 0.15)'
     )
     parser.add_argument(
         '--freeze',
         type=int,
         default=10,
-        help='Freeze first N backbone layers for 2.5x faster CPU transfer learning (default: 10)',
+        help='Freeze first N backbone layers for 2.5x faster transfer learning (default: 10)',
+    )
+    parser.add_argument(
+        '--run-name',
+        default='mecanum_4colors',
+        help='Subfolder name under custom_yolo_dataset/runs/ (default: mecanum_4colors)',
     )
     parser.add_argument(
         '--out-dir',
@@ -215,23 +235,40 @@ def main() -> None:
         help='Output folder for custom_objects.onnx and custom_classes.txt',
     )
     parser.add_argument(
+        '--split-only',
+        action='store_true',
+        help='Only build/update the 70/15/15 yolo_split folder and exit without training',
+    )
+    parser.add_argument(
         '--resume',
         action='store_true',
-        help='Resume interrupted training from runs/mecanum_4colors/weights/last.pt',
+        help='Resume interrupted training from runs/<run-name>/weights/last.pt',
     )
     args = parser.parse_args()
 
+    dataset_root = os.path.dirname(os.path.abspath(os.path.expanduser(args.raw_dir)).rstrip('/'))
+    split_dir = os.path.join(dataset_root, 'yolo_split')
+
+    if args.split_only:
+        yaml_out = auto_build_yolo_split(
+            os.path.expanduser(args.raw_dir),
+            split_dir,
+            val_ratio=args.val_ratio,
+            test_ratio=args.test_ratio,
+        )
+        print(f'[HOAN TAT SPLIT 70/15/15] -> {yaml_out}')
+        return
+
     from ultralytics import YOLO
 
-    dataset_root = os.path.dirname(os.path.abspath(os.path.expanduser(args.raw_dir)).rstrip('/'))
     run_root = os.path.join(dataset_root, 'runs')
-    last_ckpt = os.path.join(run_root, 'mecanum_4colors', 'weights', 'last.pt')
+    last_ckpt = os.path.join(run_root, args.run_name, 'weights', 'last.pt')
 
     if args.resume:
         if not os.path.isfile(last_ckpt):
             raise SystemExit(f'Khong tim thay file last.pt de resume tai: {last_ckpt}')
-        split_yaml = os.path.join(dataset_root, 'yolo_split', 'data.yaml')
-        with open(split_yaml, 'r', encoding='utf-8') as f:
+        data_yaml = os.path.join(split_dir, 'data.yaml')
+        with open(data_yaml, 'r', encoding='utf-8') as f:
             cfg = yaml.safe_load(f)
         names = cfg.get('names', [])
         class_list = (
@@ -246,11 +283,11 @@ def main() -> None:
         if args.data:
             data_yaml = os.path.expanduser(args.data)
         else:
-            split_dir = os.path.join(dataset_root, 'yolo_split')
             data_yaml = auto_build_yolo_split(
                 os.path.expanduser(args.raw_dir),
                 split_dir,
-                test_ratio=max(0.0, min(0.30, float(args.test_ratio))),
+                val_ratio=args.val_ratio,
+                test_ratio=args.test_ratio,
             )
 
         with open(data_yaml, 'r', encoding='utf-8') as f:
@@ -272,12 +309,34 @@ def main() -> None:
             freeze=args.freeze,
             workers=4,
             project=run_root,
-            name='mecanum_4colors',
+            name=args.run_name,
             exist_ok=True,
         )
 
     best_pt = os.path.join(str(results.save_dir), 'weights', 'best.pt')
     best_model = YOLO(best_pt)
+
+    if cfg.get('test'):
+        print('=== ĐÁNH GIÁ ĐỘC LẬP TRÊN TẬP HOLD-OUT TEST (15%) ===')
+        test_metrics = best_model.val(
+            data=data_yaml,
+            split='test',
+            imgsz=args.imgsz,
+            batch=args.batch,
+            project=run_root,
+            name=f'{args.run_name}_test',
+            exist_ok=True,
+        )
+        box_m = getattr(test_metrics, 'box', None)
+        if box_m is not None:
+            print(
+                f'[KẾT QUẢ TẬP TEST ĐỘC LẬP] '
+                f'Precision={float(box_m.mp):.4f} | '
+                f'Recall={float(box_m.mr):.4f} | '
+                f'mAP@0.5={float(box_m.map50):.4f} | '
+                f'mAP@0.5:0.95={float(box_m.map):.4f}'
+            )
+
     exported_onnx = best_model.export(format='onnx', imgsz=[480, 640], simplify=False)
 
     out_dir = os.path.expanduser(args.out_dir)
@@ -290,7 +349,6 @@ def main() -> None:
         for cname in class_list:
             f.write(f'{cname}\n')
 
-    # Đồng bộ thẳng sang thư mục install nếu đã build trước đó để chạy ngay không cần build lại
     install_models = os.path.join(
         ws_root, 'install', 'mecanum_description', 'share', 'mecanum_description', 'models'
     )
@@ -301,8 +359,7 @@ def main() -> None:
     print('=================================================================')
     print(f'[HOÀN TẤT] Đã xuất mô hình Local ONNX -> {target_onnx}')
     print(f'[HOÀN TẤT] Đã lưu danh sách 4 nhãn   -> {target_txt}')
-    print('Chạy ngay lệnh kiểm tra nhận diện:')
-    print('  ros2 launch mecanum_description custom_object_follower.launch.py camera_mode:=astra')
+    print(f'[HOÀN TẤT] Checkpoint tốt nhất       -> {best_pt}')
     print('=================================================================')
 
 

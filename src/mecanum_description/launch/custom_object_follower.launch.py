@@ -50,6 +50,12 @@ def generate_launch_description():
     target_class = LaunchConfiguration('target_class')
     target_color = LaunchConfiguration('target_color')
     auto_lock_moving = LaunchConfiguration('auto_lock_moving')
+    auto_lock_box = LaunchConfiguration('auto_lock_box')
+    require_start_button = LaunchConfiguration('require_start_button')
+    conf_thresh = LaunchConfiguration('conf_thresh')
+    low_conf_thresh = LaunchConfiguration('low_conf_thresh')
+    enable_hsv_fallback = LaunchConfiguration('enable_hsv_fallback')
+    max_box_size_m = LaunchConfiguration('max_box_size_m')
     enable_follower = LaunchConfiguration('enable_follower')
     controller_mode = LaunchConfiguration('controller_mode')
     launch_nav2_dwb = LaunchConfiguration('launch_nav2_dwb')
@@ -69,7 +75,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'camera_mode',
             default_value='astra',
-            description="Camera source: 'astra', 'remote_astra', 'gazebo', or 'webcam'",
+            description="Camera source: 'astra', 'remote_astra', or 'webcam'",
         ),
         DeclareLaunchArgument(
             'use_compressed',
@@ -103,8 +109,38 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'auto_lock_moving',
+            default_value='false',
+            description='Keep false so robot waits for manual Click-Lock + START button',
+        ),
+        DeclareLaunchArgument(
+            'auto_lock_box',
+            default_value='false',
+            description='Keep false so robot does not auto-lock when boxes appear',
+        ),
+        DeclareLaunchArgument(
+            'require_start_button',
             default_value='true',
-            description='Auto-lock onto matching object that starts moving',
+            description='Require locking a box AND clicking START on HUD before robot moves',
+        ),
+        DeclareLaunchArgument(
+            'conf_thresh',
+            default_value='0.56',
+            description='YOLO11n confidence threshold to reject background false positives',
+        ),
+        DeclareLaunchArgument(
+            'low_conf_thresh',
+            default_value='0.48',
+            description='Minimum color-verified YOLO confidence threshold',
+        ),
+        DeclareLaunchArgument(
+            'enable_hsv_fallback',
+            default_value='false',
+            description='Disable raw HSV contour invention so non-box colored objects are ignored',
+        ),
+        DeclareLaunchArgument(
+            'max_box_size_m',
+            default_value='0.24',
+            description='Max physical 3D width/height (m) in Astra Depth to reject chairs/clothes',
         ),
         DeclareLaunchArgument(
             'enable_follower',
@@ -153,13 +189,13 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'target_dist',
-            default_value='0.55',
-            description='Desired standoff distance (m) from rear-mast camera (~28cm from nose)',
+            default_value='0.80',
+            description='Desired standoff distance (m) from rear-mast camera (~50cm from nose)',
         ),
         DeclareLaunchArgument(
             'max_detect_dist',
-            default_value='1.60',
-            description='Maximum detection distance (meters) so far clutter is ignored',
+            default_value='2.80',
+            description='Maximum detection distance (meters) for cornering and obstacle detours',
         ),
         DeclareLaunchArgument(
             'cam_x_offset_m',
@@ -178,8 +214,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'fallback_box_diag_m',
-            default_value='0.065',
-            description='Fallback target diagonal (m, 0.065m for 4x4x4cm cube) when no Depth',
+            default_value='0.095',
+            description='Fallback target diagonal (m) when running RGB without hardware Depth',
         ),
         DeclareLaunchArgument(
             'flip_camera_180',
@@ -188,8 +224,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'fps',
-            default_value='15',
-            description='Astra Pro RGB and Depth frame rate',
+            default_value='30',
+            description='Astra Pro native hardware RGB and Depth frame rate (30 FPS)',
         ),
         DeclareLaunchArgument(
             'pi_ip',
@@ -207,15 +243,11 @@ def generate_launch_description():
         cam_pitch = float(LaunchConfiguration('cam_pitch_deg').perform(context).strip())
         cmode_val = camera_mode.perform(context).strip().lower()
         foll_val = enable_follower.perform(context).strip().lower() in ('true', '1', 'yes')
-        sim_val = (
-            use_sim_time.perform(context).strip().lower() in ('true', '1', 'yes')
-            or cmode_val == 'gazebo'
-        )
         explicit_pi = LaunchConfiguration('pi_ip').perform(context).strip()
         vbox_gui_actions = list(setup_virtualbox_gui_env())
         dds_actions = (
             list(setup_fastdds_wifi_unicast(explicit_peer_ip=explicit_pi))
-            if (not sim_val and (cmode_val == 'remote_astra' or foll_val))
+            if (cmode_val == 'remote_astra' or foll_val)
             else []
         )
 
@@ -223,7 +255,7 @@ def generate_launch_description():
             LogInfo(
                 msg=(
                     f'[Option2 Armless Rear-Mast] cam_x={cam_x:+.3f}m cam_y={cam_y:+.4f}m '
-                    f'pitch={cam_pitch:.1f}deg flip180={resolved_flip} sim={sim_val}'
+                    f'pitch={cam_pitch:.1f}deg flip180={resolved_flip}'
                 )
             ),
             Node(
@@ -232,17 +264,23 @@ def generate_launch_description():
                 name='astra_yolo_object_tracker',
                 output='screen',
                 parameters=[{
-                    'use_sim_time': sim_val,
+                    'use_sim_time': ParameterValue(use_sim_time, value_type=bool),
                     'camera_mode': camera_mode,
-                    'use_compressed': use_compressed,
-                    'show_gui': show_gui,
+                    'use_compressed': ParameterValue(use_compressed, value_type=bool),
+                    'show_gui': ParameterValue(show_gui, value_type=bool),
                     'model_path': model_path,
                     'classes_path': classes_path,
                     'target_class': target_class,
                     'target_color': target_color,
-                    'auto_lock_moving': auto_lock_moving,
+                    'auto_lock_moving': ParameterValue(auto_lock_moving, value_type=bool),
+                    'auto_lock_box': ParameterValue(auto_lock_box, value_type=bool),
+                    'require_start_button': ParameterValue(require_start_button, value_type=bool),
+                    'conf_thresh': ParameterValue(conf_thresh, value_type=float),
+                    'low_conf_thresh': ParameterValue(low_conf_thresh, value_type=float),
+                    'enable_hsv_fallback': ParameterValue(enable_hsv_fallback, value_type=bool),
+                    'max_box_size_m': ParameterValue(max_box_size_m, value_type=float),
                     'max_depth_m': ParameterValue(max_detect_dist, value_type=float),
-                    'fallback_box_diag_m': fallback_box_diag_m,
+                    'fallback_box_diag_m': ParameterValue(fallback_box_diag_m, value_type=float),
                     'flip_camera_180': resolved_flip,
                     'cam_x_offset_m': cam_x,
                     'cam_y_offset_m': cam_y,
@@ -255,10 +293,10 @@ def generate_launch_description():
                 name='astra_custom_object_follower',
                 output='screen',
                 parameters=[{
-                    'use_sim_time': sim_val,
+                    'use_sim_time': ParameterValue(use_sim_time, value_type=bool),
                     'controller_mode': controller_mode,
                     'nav2_global_frame': nav2_global_frame,
-                    'target_dist_m': target_dist,
+                    'target_dist_m': ParameterValue(target_dist, value_type=float),
                     'cam_x_offset_m': cam_x,
                     'cam_y_offset_m': cam_y,
                     'cam_pitch_deg': cam_pitch,
@@ -275,11 +313,13 @@ def generate_launch_description():
                 AnyLaunchDescriptionSource(astra_launch_file),
                 launch_arguments={
                     'depth_registration': 'true',
+                    'enable_depth': 'true',
                     'enable_point_cloud': 'false',
                     'enable_colored_point_cloud': 'false',
                     'color_fps': fps,
                     'depth_fps': fps,
                     'enable_ir': 'false',
+                    'publish_tf': 'false',
                 }.items(),
                 condition=IfCondition(start_local_astra),
             )

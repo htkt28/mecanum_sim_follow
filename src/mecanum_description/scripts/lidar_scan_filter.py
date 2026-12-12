@@ -31,8 +31,8 @@ class LidarScanFilter(Node):
         # Che phản xạ sát đuôi xe của cột Camera 2x2cm (0° trong laser_frame = phía sau xe)
         self.declare_parameter('rear_mast_mask_enable', True)
         self.declare_parameter('rear_mast_center_deg', 0.0)
-        self.declare_parameter('rear_mast_half_angle_deg', 12.0)
-        self.declare_parameter('rear_mast_max_dist_m', 0.24)
+        self.declare_parameter('rear_mast_half_angle_deg', 18.0)
+        self.declare_parameter('rear_mast_max_dist_m', 0.25)
 
         in_topic = self.get_parameter('input_topic').value
         out_topic = self.get_parameter('output_topic').value
@@ -78,8 +78,8 @@ class LidarScanFilter(Node):
         leg_jump = float(self.get_parameter('thin_leg_bg_jump_m').value)
         mask_mast = bool(self._get_param_or('rear_mast_mask_enable', True))
         mast_center_rad = math.radians(float(self._get_param_or('rear_mast_center_deg', 0.0)))
-        mast_half_rad = math.radians(float(self._get_param_or('rear_mast_half_angle_deg', 12.0)))
-        mast_max_d = float(self._get_param_or('rear_mast_max_dist_m', 0.24))
+        mast_half_rad = math.radians(float(self._get_param_or('rear_mast_half_angle_deg', 18.0)))
+        mast_max_d = float(self._get_param_or('rear_mast_max_dist_m', 0.25))
 
         r = raw_ranges.astype(np.float64, copy=True)
 
@@ -210,7 +210,7 @@ def main(args=None) -> None:
     node = LidarScanFilter()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         node.destroy_node()

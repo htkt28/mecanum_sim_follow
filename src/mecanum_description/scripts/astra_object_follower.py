@@ -39,6 +39,29 @@ def slew_limit(
     return prev + clamp(target - prev, -max_step, max_step)
 
 
+def slew_limit_breakaway(
+    target: float,
+    prev: float,
+    max_acc: float,
+    max_dec: float,
+    dt: float,
+    v_break: float,
+) -> float:
+    """Jump past static-friction deadband on initial start while keeping smooth deceleration."""
+    if dt <= 0.0:
+        return prev
+    if abs(target) < 0.65 * v_break:
+        return slew_limit(target, prev, max_acc, max_dec, dt)
+    if prev != 0.0 and (target * prev) < 0.0:
+        dec_out = slew_limit(0.0, prev, max_acc, max_dec, dt)
+        if abs(dec_out) > 1e-5:
+            return dec_out
+        return math.copysign(min(abs(target), v_break), target)
+    if abs(prev) < v_break and abs(target) > abs(prev):
+        return math.copysign(min(abs(target), v_break), target)
+    return slew_limit(target, prev, max_acc, max_dec, dt)
+
+
 def extract_scan_obstacles_and_bumpers(
     ranges,
     angle_min: float,
@@ -61,6 +84,10 @@ def extract_scan_obstacles_and_bumpers(
             a_base = angle + laser_yaw_rad
             xb = laser_x_offset_m + r * math.cos(a_base)
             yb = r * math.sin(a_base)
+            # Loại bỏ phản xạ tự thân trên khung xe & cột/cáp Camera sau đuôi [-0.195..0.195]
+            if -0.195 <= xb <= 0.195 and abs(yb) <= 0.190:
+                angle += inc
+                continue
             pts.append((xb, yb))
             if 0.14 < xb < stop_dist_m and abs(yb) < half_width_m:
                 f_cnt += 1
@@ -124,14 +151,20 @@ def scale_holonomic_wheel_cap(
 def filter_target_box_obstacles(
     obs_xy: list[tuple[float, float]],
     target_xy: tuple[float, float],
-    clear_r: float = 0.19,
+    clear_r: float = 0.13,
 ) -> list[tuple[float, float]]:
-    """Exclude LiDAR hits on the target box itself so DWB does not repel away from the goal."""
+    """Exclude hits on the target box itself (4..16cm) while keeping obstacles in front of it."""
     if not obs_xy:
         return []
     tx, ty = float(target_xy[0]), float(target_xy[1])
+    box_d = math.hypot(tx, ty)
+    min_front_r2 = max(0.0, box_d - 0.11) ** 2
     r2 = clear_r * clear_r
-    return [(ox, oy) for ox, oy in obs_xy if (ox - tx) ** 2 + (oy - ty) ** 2 > r2]
+    out: list[tuple[float, float]] = []
+    for ox, oy in obs_xy:
+        if (ox * ox + oy * oy) < min_front_r2 or ((ox - tx) ** 2 + (oy - ty) ** 2) > r2:
+            out.append((ox, oy))
+    return out
 
 
 def wrap_angle(angle: float) -> float:
@@ -222,10 +255,15 @@ class RollingGridAStarPlanner:
             return
 
         tx, ty = target_xy
+        box_d = math.hypot(tx, ty)
+        min_front_r2 = max(0.0, box_d - 0.08) ** 2
         clear_r2 = clear_target_r * clear_target_r
         raw_idx: list[tuple[int, int]] = []
         for ox, oy in obs_xy:
-            if (ox - tx) * (ox - tx) + (oy - ty) * (oy - ty) <= clear_r2:
+            if (
+                (ox * ox + oy * oy) >= min_front_r2
+                and ((ox - tx) * (ox - tx) + (oy - ty) * (oy - ty)) <= clear_r2
+            ):
                 continue
             if self.x_min <= ox <= self.x_max and self.y_min <= oy <= self.y_max:
                 ix = int(round((ox - self.x_min) / self.res))
@@ -326,6 +364,9 @@ class RollingGridAStarPlanner:
             angle_steps.append(k)
             angle_steps.append(-k)
 
+        g_norm = max(1e-3, math.hypot(gx, gy))
+        ux_g, uy_g = gx / g_norm, gy / g_norm
+
         for r_scale in (1.0, 0.88, 1.15):
             rad = max(0.18, standoff_m * r_scale)
             for step in angle_steps:
@@ -337,8 +378,9 @@ class RollingGridAStarPlanner:
                     continue
                 has_los = self.raw_sightline_clear(cx, cy, gx, gy, obs_xy)
                 los_pen = 0.0 if has_los else 8.5
+                s_perp = ux_g * cy - uy_g * cx
                 side_pen = (
-                    0.75 if (prefer_side != 0 and prefer_side * cy < -0.06) else 0.0
+                    1.35 if (prefer_side != 0 and prefer_side * s_perp < -0.04) else 0.0
                 )
                 ang_pen = 0.16 * abs(step)
                 dist_cost = math.hypot(cx, cy)
@@ -362,9 +404,16 @@ class RollingGridAStarPlanner:
         )
 
     def plan(
-        self, goal_x: float, goal_y: float, prefer_side: int = 0
+        self,
+        goal_x: float,
+        goal_y: float,
+        prefer_side: int = 0,
+        ref_xy: tuple[float, float] | None = None,
     ) -> list[tuple[float, float]]:
-        """Run 8-connected A* with soft obstacle skirt, hysteresis, and string-pulling."""
+        """Run 8-connected A* with rotation-invariant side hysteresis and string-pulling."""
+        rx_ref, ry_ref = ref_xy if ref_xy is not None else (goal_x, goal_y)
+        r_norm = max(1e-3, math.hypot(rx_ref, ry_ref))
+        ux_r, uy_r = rx_ref / r_norm, ry_ref / r_norm
         g_ix, g_iy = self.world_to_grid(goal_x, goal_y)
         if (g_ix, g_iy) == (self.ix0, self.iy0):
             return [(0.0, 0.0), (goal_x, goal_y)]
@@ -430,9 +479,11 @@ class RollingGridAStarPlanner:
                         continue
                 side_bias = 0.0
                 if prefer_side != 0:
+                    wx_c = self.x_min + nx_i * self.res
                     wy_c = self.y_min + ny_i * self.res
-                    if prefer_side * wy_c < -0.04:
-                        side_bias = 0.55
+                    s_perp = ux_r * wy_c - uy_r * wx_c
+                    if prefer_side * s_perp < -0.04:
+                        side_bias = 0.85
                 cand_g = base_g + step_len * (
                     1.0 + float(self.penalty[nx_i, ny_i]) + side_bias
                 )
@@ -512,18 +563,18 @@ class HolonomicDWBController:
         window_dt: float = 0.25,
         vx_samples: int = 9,
         vy_samples: int = 7,
-        wz_samples: int = 5,
+        wz_samples: int = 9,
         acc_lim_x: float = 0.85,
         acc_lim_y: float = 0.70,
-        acc_lim_theta: float = 0.90,
-        d_safe: float = 0.025,
-        d_inflate: float = 0.26,
+        acc_lim_theta: float = 1.40,
+        d_safe: float = 0.035,
+        d_inflate: float = 0.25,
         w_goal: float = 24.0,
         w_path: float = 22.0,
-        w_obs: float = 16.0,
-        w_gaze: float = 9.0,
-        w_twirl: float = 0.40,
-        w_smooth: float = 1.5,
+        w_obs: float = 18.0,
+        w_gaze: float = 14.5,
+        w_twirl: float = 0.25,
+        w_smooth: float = 1.4,
         x_rear: float = -0.195,
         x_front: float = 0.195,
         y_right: float = -0.195,
@@ -651,12 +702,15 @@ class HolonomicDWBController:
         vy_all = mvy.ravel()
         wz_all = mwz.ravel()
 
+        # Project (vx, vy, wz) onto wheel-speed polytope instead of dropping wz!=0 candidates!
         peak_w = np.abs(vx_all) + np.abs(vy_all) + 0.275 * np.abs(wz_all)
-        keep = peak_w <= (max_wheel_v + 1e-4)
-        vx_f = vx_all[keep]
-        vy_f = vy_all[keep]
-        wz_f = wz_all[keep]
-        if vx_f.size == 0 or not np.any(
+        scale_w = np.where(
+            peak_w > max_wheel_v, max_wheel_v / np.maximum(peak_w, 1e-6), 1.0
+        )
+        vx_f = vx_all * scale_w
+        vy_f = vy_all * scale_w
+        wz_f = wz_all * scale_w
+        if not np.any(
             (np.abs(vx_f) < 1e-4) & (np.abs(vy_f) < 1e-4) & (np.abs(wz_f) < 1e-4)
         ):
             vx_f = np.append(vx_f, 0.0)
@@ -735,13 +789,21 @@ class HolonomicDWBController:
         dp_x = px_c[:, :, None] - path_arr[None, None, :, 0]
         dp_y = py_c[:, :, None] - path_arr[None, None, :, 1]
         min_pdist = np.min(np.hypot(dp_x, dp_y), axis=2)
-        path_w = 0.55 * self.w_path if direct_clear else self.w_path
+        path_w = 0.45 * self.w_path if direct_clear else self.w_path
         cost_path = path_w * np.mean(min_pdist, axis=1)
 
         gx, gy = float(box_xy[0]), float(box_xy[1])
-        des_yaw = np.arctan2(gy - ys[:, -1], gx - xs[:, -1])
-        err_yaw = np.abs(np.arctan2(np.sin(ths[:, -1] - des_yaw), np.cos(ths[:, -1] - des_yaw)))
-        cost_gaze = self.w_gaze * err_yaw
+        # Chân trời xoay 0.85s bám nhạy hướng mục tiêu mà không lắc đầu
+        gaze_idx = min(
+            self.sim_steps - 1, max(1, int(round(0.85 / max(1e-3, self.dt_sim))) - 1)
+        )
+        aim_x, aim_y = (gx, gy) if direct_clear else (sx, sy)
+        des_yaw = np.arctan2(aim_y - ys[:, gaze_idx], aim_x - xs[:, gaze_idx])
+        err_yaw = np.abs(
+            np.arctan2(np.sin(ths[:, gaze_idx] - des_yaw), np.cos(ths[:, gaze_idx] - des_yaw))
+        )
+        gaze_w = self.w_gaze if direct_clear else (0.80 * self.w_gaze)
+        cost_gaze = gaze_w * err_yaw
 
         cost_twirl = self.w_twirl * np.abs(wz_f)
         cost_smooth = self.w_smooth * (
@@ -776,24 +838,27 @@ class AstraMecanumFollower(Node):
         self.declare_parameter('yaw_deadband_rad', 0.05)
         self.declare_parameter('kp_vx', 0.75)
         self.declare_parameter('kp_vy', 0.65)
-        self.declare_parameter('kp_wz', 1.05)
-        # Giới hạn tốc độ & gia tốc êm chống trượt con lăn Mecanum 45° trên nền gạch men
+        self.declare_parameter('kp_wz', 1.60)
+        # Giới hạn tốc độ & gia tốc êm chống trượt bánh Mecanum và chống nhòe ảnh (motion blur)
         self.declare_parameter('max_vx', 0.18)
         self.declare_parameter('max_vy', 0.15)
-        self.declare_parameter('max_wz', 0.45)
+        self.declare_parameter('max_wz', 0.54)
         self.declare_parameter('max_wheel_speed_m_s', 0.24)
-        self.declare_parameter('max_accel_x', 0.32)
-        self.declare_parameter('max_accel_y', 0.26)
-        self.declare_parameter('max_decel_xy', 0.48)
-        self.declare_parameter('max_alpha_z', 0.90)
-        self.declare_parameter('safety_stop_dist_m', 0.30)
-        self.declare_parameter('safety_half_width_m', 0.21)
+        self.declare_parameter('max_accel_x', 0.42)
+        self.declare_parameter('max_accel_y', 0.34)
+        self.declare_parameter('max_decel_xy', 0.56)
+        self.declare_parameter('max_alpha_z', 1.55)
+        self.declare_parameter('enable_breakaway_kick', True)
+        self.declare_parameter('cardinal_only', False)
+        self.declare_parameter('pp_lookahead_sec', 0.48)
+        self.declare_parameter('safety_stop_dist_m', 0.32)
+        self.declare_parameter('safety_half_width_m', 0.20)
         self.declare_parameter('safety_min_points', 1)
         self.declare_parameter('laser_x_offset_m', -0.01)
         self.declare_parameter('laser_yaw_rad', math.pi)
-        self.declare_parameter('robot_radius_m', 0.23)
+        self.declare_parameter('robot_radius_m', 0.25)
         self.declare_parameter('soft_clearance_m', 0.46)
-        self.declare_parameter('lookahead_dist_m', 0.42)
+        self.declare_parameter('lookahead_dist_m', 0.44)
         self.declare_parameter('target_memory_sec', 18.0)
         self.declare_parameter('target_timeout_sec', 18.0)
         # Đề tài 2 / PA2: Cột 30cm ốp mặt sau Tầng 2 + đế 6cm + Astra Pro song song mặt đất (0°)
@@ -804,7 +869,7 @@ class AstraMecanumFollower(Node):
         self.declare_parameter('dwb_sim_steps', 14)
         self.declare_parameter('dwb_vx_samples', 9)
         self.declare_parameter('dwb_vy_samples', 7)
-        self.declare_parameter('dwb_wz_samples', 5)
+        self.declare_parameter('dwb_wz_samples', 9)
         self.declare_parameter('nav2_global_frame', 'map')
         self.declare_parameter('nav2_goal_replan_sec', 0.65)
         self.declare_parameter('nav2_goal_min_shift_m', 0.14)
@@ -836,11 +901,24 @@ class AstraMecanumFollower(Node):
         self.has_world_target = False
         self.target_world_x = 0.0
         self.target_world_y = 0.0
+        self.prev_raw_xw = 0.0
+        self.prev_raw_yw = 0.0
         self.target_vel_wx = 0.0
         self.target_vel_wy = 0.0
         self.last_target_time = 0.0
         self.target_x_opt = 0.0
         self.target_z_opt = 0.85
+        self.obs_xb = 0.85
+        self.obs_yb = 0.0
+        self.obs_odom_x = 0.0
+        self.obs_odom_y = 0.0
+        self.obs_odom_yaw = 0.0
+        self.prev_yaw_cam = 0.0
+        self.cam_yaw_vel = 0.0
+        self.edge_exit_sign = 0
+        self.edge_exit_start_yaw = 0.0
+        self.edge_exit_dist = 0.55
+        self.last_seen_yaw_sign = 0
 
         self.scan_obs_base: list[tuple[float, float]] = []
         self.block_front = False
@@ -900,7 +978,9 @@ class AstraMecanumFollower(Node):
         )
 
     def ekf_odom_cb(self, msg: Odometry) -> None:
-        """Update robot pose in world frame from EKF /odom."""
+        """Update robot pose in world frame from EKF /odom (rejecting diverged yaw cov)."""
+        if float(msg.pose.covariance[35]) > 1.5:
+            return
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
         self.odom_x = float(p.x)
@@ -952,6 +1032,8 @@ class AstraMecanumFollower(Node):
             self.has_world_target = False
             self.target_vel_wx = 0.0
             self.target_vel_wy = 0.0
+            self.edge_exit_sign = 0
+            self.cam_yaw_vel = 0.0
             if self.controller_mode == 'nav2_dwb':
                 self._cancel_nav2_goal()
             return
@@ -976,20 +1058,60 @@ class AstraMecanumFollower(Node):
         yw_obs = self.odom_y + xb * sy + yb * cy
 
         if not self.has_world_target or (now - self.last_target_time) > 2.0:
+            self.obs_xb = xb
+            self.obs_yb = yb
             self.target_world_x = xw_obs
             self.target_world_y = yw_obs
+            self.prev_raw_xw = xw_obs
+            self.prev_raw_yw = yw_obs
             self.target_vel_wx = 0.0
             self.target_vel_wy = 0.0
         else:
             dt = now - self.last_target_time
+            if dt < 0.45:
+                dxb = clamp(xb - self.obs_xb, -0.22, 0.22)
+                self.obs_xb = 0.35 * self.obs_xb + 0.65 * (self.obs_xb + dxb)
+                self.obs_yb = 0.20 * self.obs_yb + 0.80 * yb
+            else:
+                self.obs_xb = xb
+                self.obs_yb = yb
             if 0.02 <= dt <= 0.80:
-                vx_inst = clamp((xw_obs - self.target_world_x) / dt, -0.35, 0.35)
-                vy_inst = clamp((yw_obs - self.target_world_y) / dt, -0.35, 0.35)
-                self.target_vel_wx = 0.65 * self.target_vel_wx + 0.35 * vx_inst
-                self.target_vel_wy = 0.65 * self.target_vel_wy + 0.35 * vy_inst
-            self.target_world_x = 0.30 * self.target_world_x + 0.70 * xw_obs
-            self.target_world_y = 0.30 * self.target_world_y + 0.70 * yw_obs
+                vx_inst = clamp((xw_obs - self.prev_raw_xw) / dt, -0.55, 0.55)
+                vy_inst = clamp((yw_obs - self.prev_raw_yw) / dt, -0.55, 0.55)
+                self.target_vel_wx = 0.62 * self.target_vel_wx + 0.38 * vx_inst
+                self.target_vel_wy = 0.62 * self.target_vel_wy + 0.38 * vy_inst
+            else:
+                self.target_vel_wx *= 0.50
+                self.target_vel_wy *= 0.50
+            self.prev_raw_xw = xw_obs
+            self.prev_raw_yw = yw_obs
+            self.target_world_x = 0.35 * self.target_world_x + 0.65 * xw_obs
+            self.target_world_y = 0.35 * self.target_world_y + 0.65 * yw_obs
 
+        self.obs_odom_x = self.odom_x
+        self.obs_odom_y = self.odom_y
+        self.obs_odom_yaw = self.odom_yaw
+
+        yaw_cam_now = math.atan2(yb - cam_dy, max(0.08, xb - cam_dx))
+        dt_cam = now - self.last_target_time
+        if not self.has_world_target or dt_cam > 0.80:
+            self.cam_yaw_vel = 0.0
+        elif dt_cam >= 0.02:
+            raw_w_cam = clamp(wrap_angle(yaw_cam_now - self.prev_yaw_cam) / dt_cam, -1.5, 1.5)
+            self.cam_yaw_vel = 0.55 * self.cam_yaw_vel + 0.45 * raw_w_cam
+        self.prev_yaw_cam = yaw_cam_now
+
+        if abs(yaw_cam_now) >= math.radians(11.5) or (
+            abs(yaw_cam_now) >= math.radians(7.5)
+            and (yaw_cam_now * self.cam_yaw_vel) > 0.02
+        ):
+            self.edge_exit_sign = 1 if yaw_cam_now > 0.0 else -1
+            self.edge_exit_start_yaw = self.odom_yaw
+            self.edge_exit_dist = xb
+        elif abs(yaw_cam_now) < math.radians(7.5) and abs(self.cam_yaw_vel) <= 0.12:
+            self.edge_exit_sign = 0
+        if abs(yaw_cam_now) > math.radians(10.0):
+            self.last_seen_yaw_sign = 1 if yaw_cam_now > 0.0 else -1
         self.has_world_target = True
         self.last_target_time = now
 
@@ -1167,17 +1289,36 @@ class AstraMecanumFollower(Node):
                 self._brake_to_stop(dt_ctrl)
             return
 
-        tau = 0.70
-        decay_disp = tau * (1.0 - math.exp(-max(0.0, dt_unseen) / tau))
-        xw_pred = self.target_world_x + self.target_vel_wx * decay_disp
-        yw_pred = self.target_world_y + self.target_vel_wy * decay_disp
-
-        dx_w = xw_pred - self.odom_x
-        dy_w = yw_pred - self.odom_y
         cy = math.cos(self.odom_yaw)
         sy = math.sin(self.odom_yaw)
+        if dt_unseen < 0.35:
+            # Khi đang thấy trực tiếp hộp: neo thẳng theo ảnh camera bù dịch chuyển ngắn,
+            # triệt tiêu hoàn toàn sai số tích lũy /odom và không bị vọt vận tốc ảo!
+            c0 = math.cos(self.obs_odom_yaw)
+            s0 = math.sin(self.obs_odom_yaw)
+            xw_live = self.obs_odom_x + self.obs_xb * c0 - self.obs_yb * s0
+            yw_live = self.obs_odom_y + self.obs_xb * s0 + self.obs_yb * c0
+            dx_w = xw_live - self.odom_x
+            dy_w = yw_live - self.odom_y
+        else:
+            tau = 0.65
+            decay_disp = tau * (1.0 - math.exp(-max(0.0, dt_unseen - 0.35) / tau))
+            xw_pred = self.target_world_x + clamp(self.target_vel_wx * decay_disp, -0.32, 0.32)
+            yw_pred = self.target_world_y + clamp(self.target_vel_wy * decay_disp, -0.32, 0.32)
+            dx_w = xw_pred - self.odom_x
+            dy_w = yw_pred - self.odom_y
         gx = dx_w * cy + dy_w * sy
         gy = -dx_w * sy + dy_w * cy
+
+        # Điểm ngắm đón đầu Pure-Pursuit (Lookahead Aim Point) khi mục tiêu đang di chuyển/vào cua
+        pp_sec = float(self.get_parameter('pp_lookahead_sec').value)
+        tvx_b = self.target_vel_wx * cy + self.target_vel_wy * sy
+        tvy_b = -self.target_vel_wx * sy + self.target_vel_wy * cy
+        if dt_unseen < 0.35 and math.hypot(tvx_b, tvy_b) >= 0.045:
+            gx_aim = max(0.18, gx + clamp(tvx_b * pp_sec, -0.14, 0.28))
+            gy_aim = gy + clamp(tvy_b * pp_sec, -0.32, 0.32)
+        else:
+            gx_aim, gy_aim = gx, gy
 
         cam_dx = float(self.get_parameter('cam_x_offset_m').value)
         d_des = max(0.32, float(self.get_parameter('target_dist_m').value) + cam_dx)
@@ -1193,18 +1334,27 @@ class AstraMecanumFollower(Node):
         max_wz = float(self.get_parameter('max_wz').value)
         lookahead = float(self.get_parameter('lookahead_dist_m').value)
 
-        self.planner.update_from_points(self.scan_obs_base, (gx, gy))
-        dwb_obs = filter_target_box_obstacles(self.scan_obs_base, (gx, gy), clear_r=0.19)
-        sx, sy_goal = self.planner.select_standoff_goal(
-            gx, gy, d_des, self.scan_obs_base, prefer_side=self.detour_side
-        )
-        goal_dist = math.hypot(sx, sy_goal)
+        cam_dy = float(self.get_parameter('cam_y_offset_m').value)
         box_dist = math.hypot(gx, gy)
         yaw_box = math.atan2(gy, gx)
+        yaw_cam = math.atan2(gy - cam_dy, max(0.08, gx - cam_dx))
+        yaw_aim = math.atan2(gy_aim - cam_dy, max(0.12, gx_aim - cam_dx))
+        clear_box_r = 0.13
+        dwb_obs = filter_target_box_obstacles(self.scan_obs_base, (gx, gy), clear_r=clear_box_r)
+        self.planner.update_from_points(
+            self.scan_obs_base, (gx, gy), clear_target_r=clear_box_r
+        )
+        sx, sy_goal = self.planner.select_standoff_goal(
+            gx, gy, d_des, dwb_obs, prefer_side=self.detour_side
+        )
+        goal_dist = math.hypot(sx, sy_goal)
 
+        sightline_clear = self.planner.raw_sightline_clear(
+            0.0, 0.0, gx, gy, dwb_obs, clearance_m=0.14
+        )
         direct_clear = (
             self.planner.line_free(0.0, 0.0, sx, sy_goal, check_soft=True)
-            and self.planner.raw_sightline_clear(0.0, 0.0, gx, gy, self.scan_obs_base)
+            and sightline_clear
         )
         max_wheel_v = float(self.get_parameter('max_wheel_speed_m_s').value)
 
@@ -1220,9 +1370,10 @@ class AstraMecanumFollower(Node):
             )
             return
 
+        corner_pursuit_expired = False
         dwb_local_plan: list[tuple[float, float]] = [(0.0, 0.0)]
         if self.controller_mode == 'dwb':
-            if direct_clear and dt_unseen < 0.45:
+            if direct_clear and dt_unseen < 0.35:
                 self.detour_side = 0
                 ref_path = [(0.0, 0.0), (sx, sy_goal)]
                 self._publish_path(ref_path)
@@ -1232,22 +1383,74 @@ class AstraMecanumFollower(Node):
                 else:
                     raw_vx, raw_vy, raw_wz, dwb_local_plan = self.dwb.compute_velocity(
                         self.prev_vx, self.prev_vy, self.prev_wz,
-                        subgoal_xy=(sx, sy_goal), box_xy=(gx, gy), ref_path=ref_path,
+                        subgoal_xy=(sx, sy_goal), box_xy=(gx_aim, gy_aim), ref_path=ref_path,
                         obs_xy=dwb_obs, max_vx=max_vx, max_vy=max_vy, max_wz=max_wz,
                         max_rev=0.11, max_wheel_v=max_wheel_v, direct_clear=True,
                     )
+                    # Pure-Pursuit Curvature + Lookahead Gaze: đón đầu mượt mà không nhòe camera
+                    if (
+                        abs(yaw_aim) >= yaw_dead
+                        or abs(yaw_cam) >= yaw_dead
+                        or abs(yaw_box) >= yaw_dead
+                    ):
+                        l_aim_sq = max(0.22, gx_aim * gx_aim + gy_aim * gy_aim)
+                        v_arc = max(0.08, raw_vx)
+                        kappa_pp = (2.0 * gy_aim) / l_aim_sq
+                        lead = (
+                            0.25 * self.cam_yaw_vel
+                            if (yaw_aim * self.cam_yaw_vel) > 0.0
+                            else 0.0
+                        )
+                        pp_wz = clamp(
+                            v_arc * kappa_pp + kp_wz * yaw_aim + lead, -max_wz, max_wz
+                        )
+                        if (pp_wz * raw_wz) < 0.0 or abs(pp_wz) > abs(raw_wz):
+                            raw_wz = pp_wz
+                    # Khi góc lệch lớn (|yaw_aim| > 12°): ưu tiên cung tròn mượt thay vì lùi xe
+                    if abs(yaw_aim) > math.radians(12.0):
+                        if raw_vx < 0.0 and box_dist > 0.26:
+                            raw_vx = 0.0
+                        taper = max(0.35, 1.0 - abs(yaw_aim) / math.radians(28.0))
+                        raw_vy *= taper
+            elif dt_unseen >= 0.35 and self.edge_exit_sign != 0 and direct_clear:
+                # Hộp vừa khuất qua mép khung hình ±29° -> chạy cung tròn êm (wz<=0.50 chống nhòe)
+                turned_rad = abs(wrap_angle(self.odom_yaw - self.edge_exit_start_yaw))
+                if dt_unseen <= 3.5 and turned_rad < math.radians(105.0):
+                    self._publish_path(
+                        [(0.0, 0.0), (0.28, 0.28 * float(self.edge_exit_sign))]
+                    )
+                    raw_vx = (
+                        0.06
+                        if (not self.block_front and self.edge_exit_dist > d_des)
+                        else 0.0
+                    )
+                    raw_vy = 0.0
+                    raw_wz = min(max_wz, 0.50) * float(self.edge_exit_sign)
+                else:
+                    self.edge_exit_sign = 0
+                    corner_pursuit_expired = True
+                    raw_vx = raw_vy = raw_wz = 0.0
             else:
-                planned = self.planner.plan(sx, sy_goal, prefer_side=self.detour_side)
+                planned = self.planner.plan(
+                    sx, sy_goal, prefer_side=self.detour_side, ref_xy=(gx, gy)
+                )
                 self._publish_path(planned)
                 sub_la = max(0.55, lookahead)
                 wx, wy = self.planner.lookahead_point(planned, sub_la)
-                if self.detour_side == 0 and abs(wy) > 0.06:
-                    self.detour_side = 1 if wy > 0.0 else -1
+                g_nrm = max(1e-3, box_dist)
+                wy_perp = (gx * wy - gy * wx) / g_nrm
+                if self.detour_side == 0 and abs(wy_perp) > 0.06:
+                    self.detour_side = 1 if wy_perp > 0.0 else -1
                 if goal_dist <= d_dead:
                     raw_vx = raw_vy = 0.0
-                    if dt_unseen > 1.0:
-                        sweep = 0.45 * math.sin(2.0 * (dt_unseen - 1.0))
-                        raw_wz = clamp(kp_wz * wrap_angle(yaw_box + sweep), -max_wz, max_wz)
+                    turned_rad = abs(wrap_angle(self.odom_yaw - self.edge_exit_start_yaw))
+                    if (
+                        dt_unseen >= 0.35
+                        and self.edge_exit_sign != 0
+                        and dt_unseen <= 3.5
+                        and turned_rad < math.radians(100.0)
+                    ):
+                        raw_wz = min(max_wz, 0.48) * float(self.edge_exit_sign)
                     else:
                         raw_wz = (
                             0.0
@@ -1271,25 +1474,25 @@ class AstraMecanumFollower(Node):
             raw_vy = 0.0 if abs(gy) < lat_dead else clamp(kp_vy * gy, -max_vy, max_vy)
             raw_wz = 0.0 if abs(yaw_box) < yaw_dead else clamp(kp_wz * yaw_box, -max_wz, max_wz)
         else:
-            planned = self.planner.plan(sx, sy_goal, prefer_side=self.detour_side)
+            planned = self.planner.plan(
+                sx, sy_goal, prefer_side=self.detour_side, ref_xy=(gx, gy)
+            )
             self._publish_path(planned)
             wx, wy = self.planner.lookahead_point(planned, lookahead)
-            if self.detour_side == 0 and abs(wy) > 0.06:
-                self.detour_side = 1 if wy > 0.0 else -1
+            g_nrm = max(1e-3, box_dist)
+            wy_perp = (gx * wy - gy * wx) / g_nrm
+            if self.detour_side == 0 and abs(wy_perp) > 0.06:
+                self.detour_side = 1 if wy_perp > 0.0 else -1
             wp_dist = math.hypot(wx, wy)
 
             if goal_dist <= d_dead:
                 raw_vx = 0.0
                 raw_vy = 0.0
-                if dt_unseen > 1.0:
-                    sweep = 0.45 * math.sin(2.0 * (dt_unseen - 1.0))
-                    raw_wz = clamp(kp_wz * wrap_angle(yaw_box + sweep), -max_wz, max_wz)
-                else:
-                    raw_wz = (
-                        0.0
-                        if abs(yaw_box) < yaw_dead
-                        else clamp(kp_wz * yaw_box, -max_wz, max_wz)
-                    )
+                raw_wz = (
+                    0.0
+                    if abs(yaw_box) < yaw_dead
+                    else clamp(kp_wz * yaw_box, -max_wz, max_wz)
+                )
             elif wp_dist > 1e-3:
                 speed_des = clamp(0.75 * goal_dist, 0.055, max_vx)
                 dir_x = wx / wp_dist
@@ -1305,6 +1508,18 @@ class AstraMecanumFollower(Node):
                 raw_vx, raw_vy = 0.0, 0.0
                 raw_wz = clamp(kp_wz * yaw_box, -max_wz, max_wz)
 
+        if corner_pursuit_expired:
+            self._brake_to_stop(dt_ctrl)
+            return
+
+        # Đảm bảo đủ mô-men thắng ma sát con lăn Mecanum khi xoay tại chỗ bám hộp lệch góc
+        if (
+            abs(yaw_box) > max(yaw_dead, 0.14)
+            and math.hypot(raw_vx, raw_vy) < 0.05
+            and abs(raw_wz) < 0.24
+        ):
+            raw_wz = math.copysign(min(max_wz, 0.24), yaw_box)
+
         raw_vx, raw_vy, emerg_decel = apply_emergency_bumpers(
             raw_vx,
             raw_vy,
@@ -1316,19 +1531,34 @@ class AstraMecanumFollower(Node):
         )
 
         max_wheel_v = float(self.get_parameter('max_wheel_speed_m_s').value)
-        raw_vx, raw_vy, raw_wz = scale_holonomic_wheel_cap(
-            raw_vx, raw_vy, raw_wz, max_wheel_v
-        )
+        raw_vx = clamp(raw_vx, -max_vx, max_vx)
+        raw_vy = clamp(raw_vy, -max_vy, max_vy)
+        raw_wz = clamp(raw_wz, -max_wz, max_wz)
+
+        if bool(self.get_parameter('cardinal_only').value):
+            ex, ey, ez = abs(raw_vx), abs(raw_vy), 0.275 * abs(raw_wz)
+            if ez >= ex and ez >= ey and abs(raw_wz) >= 1e-4:
+                raw_vx, raw_vy = 0.0, 0.0
+            elif ey >= ex and abs(raw_vy) >= 1e-4:
+                raw_vx, raw_wz = 0.0, 0.0
+            else:
+                raw_vy, raw_wz = 0.0, 0.0
 
         acc_x = float(self.get_parameter('max_accel_x').value)
         acc_y = float(self.get_parameter('max_accel_y').value)
-        dec_x = 0.62 if emerg_decel else float(self.get_parameter('max_decel_xy').value)
-        dec_y = 0.42 if emerg_decel else min(0.36, dec_x)
+        dec_x = 0.72 if emerg_decel else float(self.get_parameter('max_decel_xy').value)
+        dec_y = 0.46 if emerg_decel else min(0.36, dec_x)
         alp_z = float(self.get_parameter('max_alpha_z').value)
 
-        vx = slew_limit(raw_vx, self.prev_vx, acc_x, dec_x, dt_ctrl)
-        vy = slew_limit(raw_vy, self.prev_vy, acc_y, dec_y, dt_ctrl)
-        wz = slew_limit(raw_wz, self.prev_wz, alp_z, 1.3 * alp_z, dt_ctrl)
+        prev_wheel_peak = abs(self.prev_vx) + abs(self.prev_vy) + 0.275 * abs(self.prev_wz)
+        if bool(self.get_parameter('enable_breakaway_kick').value) and prev_wheel_peak < 0.055:
+            vx = slew_limit_breakaway(raw_vx, self.prev_vx, acc_x, dec_x, dt_ctrl, 0.062)
+            vy = slew_limit_breakaway(raw_vy, self.prev_vy, acc_y, dec_y, dt_ctrl, 0.068)
+            wz = slew_limit_breakaway(raw_wz, self.prev_wz, alp_z, 1.3 * alp_z, dt_ctrl, 0.16)
+        else:
+            vx = slew_limit(raw_vx, self.prev_vx, acc_x, dec_x, dt_ctrl)
+            vy = slew_limit(raw_vy, self.prev_vy, acc_y, dec_y, dt_ctrl)
+            wz = slew_limit(raw_wz, self.prev_wz, alp_z, 1.3 * alp_z, dt_ctrl)
         if abs(vx) < 0.008 and abs(raw_vx) < 1e-4:
             vx = 0.0
         if abs(vy) < 0.008 and abs(raw_vy) < 1e-4:
@@ -1353,8 +1583,12 @@ def main(args=None) -> None:
     node = AstraMecanumFollower()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
-        node.cmd_pub.publish(Twist())
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        if rclpy.ok():
+            try:
+                node.cmd_pub.publish(Twist())
+            except Exception:
+                pass
     finally:
         node.destroy_node()
         if rclpy.ok():

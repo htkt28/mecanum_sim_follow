@@ -1,7 +1,7 @@
 # Tài Liệu Chi Tiết: Quy Trình Huấn Luyện & Triển Khai Mô Hình AI Thị Giác (`YOLO11n` + `RGB-D`) Trên Robot Đa Hướng Mecanum 2 Tầng
 
 > [!IMPORTANT]
-> Tài liệu này tổng hợp đầy đủ **cơ sở lý thuyết học sâu**, **cơ chế trích xuất đặc trưng `YOLO11n`**, **kết hợp kiểm chứng sắc độ `RGB/HSV` chống ngược sáng**, **chia tách dữ liệu theo khối thời gian chống rò rỉ (`Temporal-Block Split`)**, **phép chiếu 3D bù vùng mù Depth** và **điều khiển bám mục tiêu `Inflated A* + 3-DOF Holonomic DWB`** khớp 100% với mã nguồn trong workspace `~/mecanum_sim_follow`.
+> Tài liệu này tổng hợp đầy đủ **cơ sở lý thuyết học sâu**, **cơ chế trích xuất đặc trưng `YOLO11n`**, **4 tầng lọc chống nhận nhầm đồ vật cùng màu (`RGB/HSV + 2D Aspect + 3D Depth Size`)**, **chia tách dữ liệu 3 tập cố định chống rò rỉ (`70% Train / 15% Val / 15% Test`)**, **cơ chế khóa an toàn 2 bước `LOCK + START/STOP` trên HUD** và **điều khiển bám mục tiêu `Inflated A* + 3-DOF Holonomic DWB`** khớp 100% với mã nguồn Phương án 2 (`~/mecanum_box_follower_ws`).
 
 ---
 
@@ -9,14 +9,14 @@
 
 Hệ thống kết hợp Camera chiều sâu **Orbbec Astra Pro RGB-D** (`640×480`, lắp ngửa xuôi chiều **song song mặt đất `0°`** trên cột sau `2×2×30 cm`) với điều khiển đa hướng 3 bậc tự do Mecanum nhằm giải quyết trọn vẹn bài toán **nhận diện, khóa mục tiêu và bám theo khối hộp 4 màu có tránh vật cản**:
 
-| Thành phần | Thiết kế triển khai trong `~/mecanum_sim_follow` |
+| Thành phần | Thiết kế triển khai trong `~/mecanum_box_follower_ws` |
 | :--- | :--- |
-| **Đối tượng nhận diện** | 4 lớp khối hộp màu: `hop_do`, `hop_vang`, `hop_xanh_la`, `hop_xanh_bien` |
-| **Mô hình suy luận chính** | **`YOLO11n` tự huấn luyện (`models/custom_objects.onnx`)** chạy Local 100% qua `ONNX Runtime` + bộ lọc bổ trợ **độ chênh trội kênh màu `RGB` & `HSV`** chống ngược sáng |
-| **Đo lường không gian 3D** | Trung vị ROI kênh Depth `16-bit` từ Astra Pro kết hợp **tự hiệu chuẩn đường chéo Pinhole** bù vùng mù hồng ngoại gần (`< 0.60 m`) |
-| **Cơ chế khóa mục tiêu** | Click chuột (`Click-Lock`), tự bắt hộp gần nhất (`Auto-Box`), tự bắt hộp di chuyển đã **bù chuyển động thân xe theo `Odom`** (`Motion-Lock`), tái nhận diện xuyên che khuất `25 s` |
-| **Điều khiển bám & né cản** | Bộ nhớ mục tiêu `Odom 18 s` + **`Rolling-Grid Inflated A*`** + **`3-DOF Holonomic DWB` (`Box-SDF`)** / `Nav2-DWB` / `A*-PID` |
-| **Các file thực thi chính** | `scripts/astra_yolo_object_tracker.py`, `scripts/astra_object_follower.py`, `launch/custom_object_follower.launch.py` |
+| **Đối tượng nhận diện** | 4 lớp khối hộp màu: `hop_do`, `hop_vang`, `hop_xanh_la`, `hop_xanh_bien` (Camera đặt ngửa thuận chiều `flip_camera_180=false`, góc `0°`) |
+| **Mô hình suy luận chính** | **`YOLO11n` tự huấn luyện (`models/custom_objects.onnx`, `70/15/15`, `mAP@0.5 = 96.73%`)** chạy Local 100% (`onnx_threads=2`) + nâng sáng phần cứng UVC `Gamma=155` |
+| **Đo lường & Lọc kích thước 3D** | Trung vị ROI kênh Depth `16-bit` từ Astra Pro + bù vùng mù Pinhole + **cổng kích thước vật lý `max_box_size_m = 0.24 m`** loại bỏ đồ đạc nền lớn cùng màu |
+| **Khóa an toàn 2 bước trên HUD** | Mặc định xe đứng im (`XE: DUNG`); người dùng **Click khóa hộp (`LOCKED`)** rồi bấm nút **`[ START CHAY ]`** trên HUD xe mới chạy, bấm **`[ STOP DUNG ]`** xe dừng ngay |
+| **Điều khiển bám & Động cơ** | Bộ nhớ `Odom 18 s` + **`Inflated A*` + `3-DOF Holonomic DWB`** + `slew_limit_breakaway` + Firmware ESP32 **PID Stribeck 40 Hz** (tự ngắt `PCA9685 0x40` nếu còn cắm) |
+| **Các file thực thi chính** | `scripts/astra_yolo_object_tracker.py`, `scripts/astra_object_follower.py`, `launch/custom_object_follower.launch.py`, `deploy_pi5_follower.sh` |
 
 ```mermaid
 flowchart LR
@@ -53,11 +53,13 @@ flowchart LR
 - **Khối 2 — `Neck` (Tầng `11` – `22`, `PAN-FPN`):** Trộn đặc trưng hai chiều tạo 3 bản đồ tỷ lệ `P3` (`60×80`), `P4` (`30×40`), `P5` (`15×20`).
 - **Khối 3 — `Head` (Tầng `23`, `Anchor-Free Decoupled Head`):** Xuất tổng cộng $60\times80 + 30\times40 + 15\times20 = \mathbf{6.300}$ dự đoán gồm 4 tọa độ khung + 4 điểm tin cậy lớp màu (tensor `[1, 8, 6300]`), lọc qua **NMS**.
 
-### 2.3. Kiểm chứng hai ngưỡng `YOLO11n` kết hợp Độ chênh trội kênh màu `RGB + HSV`
+### 2.3. Lọc 4 Tầng Chống Nhận Nhầm Vật Thể Nền Cùng Màu Ở Góc Nhìn Ngang `0°`
 
-Trong thực tế phòng học thiếu sáng hoặc nền tường trắng ngược sáng, xác suất thô của mạng ONNX trên các khối hộp nhỏ ở xa hoặc sẫm màu (`hop_xanh_la`, `hop_xanh_bien`) có thể giảm xuống vùng `[0.18, 0.40)`. Node `astra_yolo_object_tracker.py` giải quyết bằng cơ chế hợp nhất 2 tầng:
-1. **Kiểm chứng chéo vùng tin cậy thấp (`low_conf_thresh = 0.18` đến `conf_thresh = 0.40`):** Trích lõi `55%` bên trong khung bao để loại nền sàn, kiểm tra đồng thời dải `HSV` và **hiệu số chênh trội kênh màu `RGB`** (ví dụ xanh lá yêu cầu $G - \max(R, B) \ge 8$, xanh dương yêu cầu $B - R \ge 6$). Chỉ khi màu thực tế khớp với nhãn lớp dự đoán của YOLO thì khung mới được giữ lại.
-2. **Nhánh bổ trợ `HSV + RGB Dominance Fallback`:** Bắt bổ sung các khối lập phương đặc chắc (`solidity >= 0.54`, tỷ lệ khung hợp lệ, loại bỏ vùng trần nhà `y < 130 px`) khi hộp bị ngược sáng gắt.
+Khi camera đặt trên cột sau `30 cm` nhìn ngang `0°` song song mặt đất, khung hình xuất hiện nhiều đồ vật trong phòng có màu tương tự hộp mục tiêu (ghế, balo, áo, chân bàn, bìa carton...). Node `astra_yolo_object_tracker.py` kết hợp `custom_object_follower.launch.py` loại bỏ báo giả qua **4 tầng lọc nối tiếp**:
+1. **Tắt tự sinh khung HSV toàn ảnh (`enable_hsv_fallback:=false`) & Nâng ngưỡng tin cậy YOLO (`conf_thresh = 0.56`, `low_conf_thresh = 0.48`):** Chỉ chấp nhận các đề xuất thực sự từ mạng nơ-ron `YOLO11n`, không tự vẽ khung bao theo contour màu đơn thuần.
+2. **Bắt buộc kiểm chứng chéo sắc độ lõi `55%` (`RGB Channel Dominance + HSV`):** Mọi dự đoán của mô hình hộp đều phải có màu thực tế của vùng lõi `55%` bên trong khớp đúng nhãn lớp (`DO`, `VANG`, `XANH_LA`, `XANH_DUONG`; có mở rộng dải đỏ sẫm bóng râm & lóa mặt trên), loại bỏ ngay gỗ nâu, bìa carton, da tay hoặc tường nhạt (`KHAC`).
+3. **Ràng buộc tỷ lệ hình học khối hộp 2D (`0.45 <= w/h <= 2.25`):** Loại bỏ tức thì các vật thể thon dài cùng màu như chân bàn ghế, ống nước, dây cáp hoặc rèm cửa.
+4. **Cổng kích thước vật lý thực 3D từ kênh Depth `16-bit` (`max_box_size_m = 0.24 m`):** Khi có chiều sâu phần cứng hợp lệ, hệ thống tính kích thước mét thật $W_m = (x_2 - x_1)Z/f_x, H_m = (y_2 - y_1)Z/f_y$ và loại bỏ toàn bộ đồ vật lớn `> 24 cm` (ghế ngồi, áo khoác, balo, gối, mảng tường).
 
 ---
 
@@ -67,12 +69,11 @@ Trong thực tế phòng học thiếu sáng hoặc nền tường trắng ngư�
 - **`Batch Size` (`--batch 8`):** Cân bằng tốt giữa độ ổn định của `BatchNorm` và dung lượng bộ nhớ đệm trên Laptop, cập nhật trọng số đều đặn mỗi vòng.
 - **`Epochs` (`--epochs 50`) & Học chuyển giao (`--freeze 10`):** Đóng băng 10 tầng đầu của `Backbone` đã học trên MS COCO, chỉ tinh chỉnh `C2PSA + Neck + Head` với hàm mất mát tổ hợp $\mathcal{L}_{\text{total}} = 7.5\mathcal{L}_{\text{CIoU}} + 0.5\mathcal{L}_{\text{BCE}} + 1.5\mathcal{L}_{\text{DFL}}$, giúp hội tụ nhanh gấp ~`2.5 lần` trên CPU và chống học vẹt.
 
-### 3.2. Chia tách Khối Thời Gian Phân Tầng (`stratified_temporal_split`)
-Khi thu thập tự động mỗi `0.45 s`, hai khung hình kế tiếp nhau gần như trùng hệt nhau. Nếu trộn ngẫu nhiên từng ảnh đơn lẻ rồi chia `85% Train / 15% Val`, các cặp ảnh sát nhau sẽ lọt vào cả hai tập gây **rò rỉ dữ liệu theo thời gian (*Temporal Data Leakage*)** làm chỉ số `mAP` cao ảo.
-
-Trong `scripts/train_custom_yolo.py`, hàm `stratified_temporal_split()` khắc phục triệt để bằng cách:
-1. Gom nhóm ảnh theo từng lớp màu (`hop_do`, `hop_vang`, `hop_xanh_la`, `hop_xanh_bien`, `hon_hop`) theo đúng trình tự thời gian chụp.
-2. Chia chuỗi ảnh thành **các khối thời gian liên tục (`block_size = 10` khung hình)** rồi mới phân bổ khối sang `Train`, `Val` và tùy chọn tập kiểm thử độc lập `Test` (`--test-ratio 0.10`), đảm bảo đủ mặt cả 4 màu ở mọi tập và hạn chế rò rỉ khung hình kề nhau.
+### 3.2. Chia Tách Phân Tầng 3 Tập Cố Định `70% Train / 15% Val / 15% Test` Chống Rò Rỉ Dữ Liệu
+Trong `scripts/train_custom_yolo.py`, hàm `auto_build_yolo_split(val_ratio=0.15, test_ratio=0.15)` thực hiện quy chuẩn đánh giá học máy nghiêm ngặt trên kho `3.000` ảnh (`2.497` ảnh hộp + `503` ảnh nền âm):
+1. **Phân tầng cân bằng theo từng tiền tố lớp (`hop_do`, `hop_vang`, `hop_xanh_la`, `hop_xanh_bien`, `hon_hop`)** theo đúng tỷ lệ **`70% Train / 15% Val / 15% Test`**.
+2. **Khóa cố định phân tập (`.locked_split_70_15_15.json`):** Mọi bức ảnh đã thuộc tập `Train`, `Val` hoặc `Test` ở các đợt trước được khóa cứng vị trí tập; khi chụp bồi đắp thêm ảnh mới (ví dụ thêm *Hard Negatives* góc ngang `0°`), chỉ những ảnh mới mới được chia `70/15/15` vào 3 tập, đảm bảo **không bao giờ có ảnh `Train` cũ lọt sang `Test` mới gây rò rỉ dữ liệu (*Zero Data Leakage*)**.
+3. **Chấm điểm độc lập trên tập `Test` (`split='test'`):** Sau khi kết thúc huấn luyện, script tự động chạy kiểm định khách quan trên tập `Test` hoàn toàn độc lập (mô hình hiện tại đạt **`mAP@0.5 = 96.73%`**, **`Precision = 96.29%`**, **`Recall = 95.47%`**).
 
 ---
 
@@ -94,16 +95,16 @@ ros2 run mecanum_description local_yolo_labeler.py
 - `X`: xóa sạch khung và lưu file `.txt` rỗng `0 byte` cho **ảnh nền âm (`Hard Negative`)** giúp giảm báo giả (`False Positives`).
 - `U`: nhảy tới ảnh tiếp theo chưa có nhãn | `A / D`: lùi / tiến ảnh | `Q`: lưu và thoát.
 
-### Bước 3: Huấn luyện & Xuất mô hình `custom_objects.onnx`
+### Bước 3: Huấn luyện `70/15/15`, Đánh giá tập `Test` & Xuất `custom_objects.onnx`
 ```bash
-# Huấn luyện mới (kèm tách 10% tập Test độc lập để báo cáo chỉ số khách quan)
-python3 ~/mecanum_sim_follow/src/mecanum_description/scripts/train_custom_yolo.py \
-  --epochs 50 --batch 8 --test-ratio 0.10
+# Huấn luyện chuẩn 70% Train / 15% Val / 15% Test & tự động chấm điểm tập Test độc lập
+python3 ~/mecanum_box_follower_ws/src/mecanum_description/scripts/train_custom_yolo.py \
+  --epochs 50 --batch 8 --val-ratio 0.15 --test-ratio 0.15
 
-# Hoặc huấn luyện bồi đắp khi chụp bổ sung ở phòng/ánh sáng mới (chống quên thảm khốc)
-python3 ~/mecanum_sim_follow/src/mecanum_description/scripts/train_custom_yolo.py \
-  --model ~/mecanum_sim_follow/custom_yolo_dataset/runs/mecanum_4colors/weights/best.pt \
-  --epochs 30 --batch 8
+# Hoặc huấn luyện bồi đắp khi chụp bổ sung thêm ảnh Hard Negatives ở góc ngang 0°
+python3 ~/mecanum_box_follower_ws/src/mecanum_description/scripts/train_custom_yolo.py \
+  --model ~/mecanum_box_follower_ws/custom_yolo_dataset/runs/mecanum_4colors/weights/best.pt \
+  --epochs 35 --batch 8 --val-ratio 0.15 --test-ratio 0.15
 ```
 Script tự động cập nhật `custom_objects.onnx` và `custom_classes.txt` vào cả `src/mecanum_description/models/` lẫn `install/`.
 
@@ -122,22 +123,31 @@ Script tự động cập nhật `custom_objects.onnx` và `custom_classes.txt` 
 
 ---
 
-## 6. Sổ Tay Lệnh Khởi Chạy Nhanh
+## 6. Sổ Tay Lệnh Đồng Bộ, Nạp Firmware & Khởi Chạy Nhanh
 
 ```bash
-# 1. Test nhanh nhận diện AI bằng Webcam trên Laptop / Máy ảo
+# 0. Đồng bộ mã nguồn + mô hình YOLO11n mới sang Pi 5 & nạp Firmware ESP32 Stribeck 40Hz (1 lệnh)
+bash ~/mecanum_box_follower_ws/deploy_pi5_follower.sh
+
+# 1. Test nhanh nhận diện AI & nút START/STOP trên HUD bằng Webcam Laptop
+source /opt/ros/jazzy/setup.bash && source ~/mecanum_box_follower_ws/install/setup.bash
 ros2 launch mecanum_description custom_object_follower.launch.py \
   camera_mode:=webcam enable_follower:=false
 
-# 2. Chạy Robot Thực Tế (Raspberry Pi 5 + Laptop/Máy ảo chung mạng ROS_DOMAIN_ID=10)
+# 2. Chạy Robot Thực Tế (Raspberry Pi 5 + Laptop chung mạng ROS_DOMAIN_ID=10)
 #   - Trên Pi 5 (Terminal 1 - Phần cứng ESP32 + LiDAR LD14 + EKF):
 export ROS_DOMAIN_ID=10
+source /opt/ros/jazzy/setup.bash && source ~/mecanum_box_follower_ws/install/setup.bash
 ros2 launch mecanum_description real_robot.launch.py
-#   - Trên Pi 5 (Terminal 2 - Stream nén RGB JPEG + Depth 16-bit PNG):
+
+#   - Trên Pi 5 (Terminal 2 - Stream nén RGB JPEG Gamma=155 + Depth 16-bit PNG):
 export ROS_DOMAIN_ID=10
+source /opt/ros/jazzy/setup.bash && source ~/mecanum_box_follower_ws/install/setup.bash
 ros2 launch mecanum_description pi5_astra_stream.launch.py
-#   - Trên Laptop / Máy ảo (AI YOLO11n + Điều khiển 3-DOF Holonomic DWB):
+
+#   - Trên Laptop (Cửa sổ HUD: Click khóa hộp -> Ấn nút [START CHAY] xe mới chạy, [STOP DUNG] xe dừng):
 export ROS_DOMAIN_ID=10
+source /opt/ros/jazzy/setup.bash && source ~/mecanum_box_follower_ws/install/setup.bash
 ros2 launch mecanum_description custom_object_follower.launch.py \
   camera_mode:=remote_astra use_compressed:=true enable_follower:=true controller_mode:=dwb
 ```

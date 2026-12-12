@@ -187,6 +187,25 @@ def setup_fastdds_wifi_unicast(explicit_peer_ip: str = '') -> list:
                 except Exception:
                     pass
 
+    cache_file = os.path.expanduser('~/.cache/mecanum_last_pi5_ip')
+    if peer_ip:
+        try:
+            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+            with open(cache_file, 'w', encoding='utf-8') as f:
+                f.write(f'{peer_ip}\n')
+        except OSError:
+            pass
+    elif lan_ips and os.path.isfile(cache_file):
+        try:
+            with open(cache_file, 'r', encoding='utf-8') as f:
+                cached = f.read().strip()
+            if cached.count('.') == 3 and cached not in local_ips:
+                c_pref = cached.rsplit('.', 1)[0] + '.'
+                if any(ip.startswith(c_pref) for ip in lan_ips):
+                    peer_ip = cached
+        except OSError:
+            pass
+
     if not peer_ip:
         return out_actions
 

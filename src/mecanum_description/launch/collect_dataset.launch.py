@@ -9,6 +9,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import AnyLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -54,11 +55,13 @@ def generate_launch_description():
                 AnyLaunchDescriptionSource(astra_launch_file),
                 launch_arguments={
                     'depth_registration': 'true',
+                    'enable_depth': 'true',
                     'enable_point_cloud': 'false',
                     'enable_colored_point_cloud': 'false',
-                    'color_fps': '15',
-                    'depth_fps': '15',
+                    'color_fps': '30',
+                    'depth_fps': '30',
                     'enable_ir': 'false',
+                    'publish_tf': 'false',
                 }.items(),
                 condition=IfCondition(start_astra),
             )
@@ -71,8 +74,8 @@ def generate_launch_description():
         output='screen',
         parameters=[{
             'camera_mode': camera_mode,
-            'target_per_class': target_per_class,
-            'auto_prelabel': auto_prelabel,
+            'target_per_class': ParameterValue(target_per_class, value_type=int),
+            'auto_prelabel': ParameterValue(auto_prelabel, value_type=bool),
         }],
     )
 

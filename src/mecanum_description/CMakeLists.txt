@@ -28,6 +28,7 @@ install(PROGRAMS
   scripts/astra_yolo_object_tracker.py
   scripts/pi5_astra_rgbd_streamer.py
   scripts/find_pi5.py
+  scripts/setup_pi5_astra_depth.sh
   DESTINATION lib/${PROJECT_NAME}
 )
 

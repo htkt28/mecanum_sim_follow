@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Bandwidth-friendly RGB-D (JPEG + 16-bit PNG Depth) Streamer for Raspberry Pi 5."""
 
+import fcntl
+import os
+import struct
+import subprocess
 import time
 
 import cv2
@@ -67,8 +71,13 @@ class Pi5AstraRgbdStreamer(Node):
         self.optical_frame = str(self.get_parameter('optical_frame').value)
 
         self.bridge = CvBridge()
+        self.start_ts = time.monotonic()
         self.last_color_ts = 0.0
         self.last_depth_ts = 0.0
+        self.last_info_ts = 0.0
+        self.received_astra_color = False
+        self.v4l2_fallback_active = False
+        self.info_pub = None
 
         self.color_comp_pub = self.create_publisher(
             CompressedImage,
@@ -82,25 +91,14 @@ class Pi5AstraRgbdStreamer(Node):
         )
 
         self.cap = None
-        self.v4l2_w = 640
-        self.v4l2_h = 480
-        self.info_pub = None
         if self.mode == 'v4l2_rgb':
             dev = int(self.get_parameter('video_device').value)
             w = int(self.get_parameter('width').value)
             h = int(self.get_parameter('height').value)
-            self.v4l2_w = w
-            self.v4l2_h = h
             self.info_pub = self.create_publisher(
                 CameraInfo, '/camera/depth/camera_info', qos_profile_sensor_data
             )
-            self.cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
-            if not self.cap.isOpened():
-                self.cap = cv2.VideoCapture(dev)
-            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            self.cap = self._open_v4l2_capture(dev, w, h)
             self.timer = self.create_timer(self.min_period, self._v4l2_tick)
             self.get_logger().info(
                 f'Pi5AstraRgbdStreamer [v4l2_rgb] streaming /dev/video{dev} @ '
@@ -113,13 +111,76 @@ class Pi5AstraRgbdStreamer(Node):
             self.depth_sub = self.create_subscription(
                 Image, '/camera/depth/image_raw', self._depth_cb, qos_profile_sensor_data
             )
+            self.watchdog_timer = self.create_timer(1.0, self._check_v4l2_color_fallback)
             self.get_logger().info(
                 f'Pi5AstraRgbdStreamer [astra_republish] RGB (JPEG Q={self.jpeg_quality})'
-                f' + 16-bit Depth (PNG L={self.png_level}) @ <= {1.0 / self.min_period:.1f} Hz'
+                f' + 16-bit IR Depth (PNG L={self.png_level}) @ <= {1.0 / self.min_period:.1f} Hz'
             )
+
+    @staticmethod
+    def _open_v4l2_capture(dev: int, w: int, h: int):
+        """Open V4L2 RGB camera at 30 FPS MJPG and disable dynamic slow-shutter blur."""
+        try:
+            subprocess.run(
+                ['v4l2-ctl', '-d', f'/dev/video{dev}', '-c', 'exposure_dynamic_framerate=0'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+                check=False,
+            )
+        except Exception:
+            pass
+        cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(dev)
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+        cap.set(cv2.CAP_PROP_FPS, 30.0)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        vid_s_ctrl = 0xc008561c
+        fd = None
+        try:
+            fd = os.open(f'/dev/video{int(dev)}', os.O_RDWR | os.O_NONBLOCK)
+            for cid, val in (
+                (0x00980910, 155),
+                (0x0098091c, 2),
+                (0x00980900, 10),
+                (0x00980902, 118),
+            ):
+                try:
+                    fcntl.ioctl(fd, vid_s_ctrl, bytearray(struct.pack('Ii', cid, val)))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        return cap
+
+    def _check_v4l2_color_fallback(self) -> None:
+        """Open V4L2 RGB alongside OpenNI2 Depth if libuvc cannot claim /dev/video0."""
+        if self.received_astra_color or self.v4l2_fallback_active:
+            return
+        if (time.monotonic() - self.start_ts) < 4.0:
+            return
+        dev = int(self.get_parameter('video_device').value)
+        w = int(self.get_parameter('width').value)
+        h = int(self.get_parameter('height').value)
+        self.v4l2_fallback_active = True
+        self.cap = self._open_v4l2_capture(dev, w, h)
+        self.timer = self.create_timer(self.min_period, self._v4l2_tick)
+        self.get_logger().info(
+            f'libuvc color silent -> hybrid V4L2 RGB (/dev/video{dev}) + OpenNI2 16-bit IR Depth!'
+        )
 
     def _color_cb(self, msg: Image) -> None:
         """Throttle and JPEG-compress incoming raw color frames."""
+        self.received_astra_color = True
         now = time.monotonic()
         if (now - self.last_color_ts) < self.min_period:
             return
@@ -160,6 +221,11 @@ class Pi5AstraRgbdStreamer(Node):
 
     def _v4l2_tick(self) -> None:
         """Capture and publish JPEG-compressed RGB frame in V4L2 fallback mode."""
+        if self.v4l2_fallback_active and self.received_astra_color:
+            if self.cap is not None:
+                self.cap.release()
+                self.cap = None
+            return
         if self.cap is None or not self.cap.isOpened():
             return
         ok, frame = self.cap.read()
@@ -175,18 +241,19 @@ class Pi5AstraRgbdStreamer(Node):
         out.format = 'jpeg'
         out.data = buf.tobytes()
         self.color_comp_pub.publish(out)
-        if self.info_pub is not None:
-            sx = float(self.v4l2_w) / 640.0
-            sy = float(self.v4l2_h) / 480.0
+
+        now = time.monotonic()
+        if self.info_pub is not None and (now - self.last_info_ts) >= 1.0:
+            self.last_info_ts = now
+            fh, fw = frame.shape[:2]
             cinfo = CameraInfo()
             cinfo.header = out.header
-            cinfo.width = self.v4l2_w
-            cinfo.height = self.v4l2_h
-            cinfo.k = [
-                570.34 * sx, 0.0, 319.5 * sx,
-                0.0, 570.34 * sy, 239.5 * sy,
-                0.0, 0.0, 1.0,
-            ]
+            cinfo.width = int(fw)
+            cinfo.height = int(fh)
+            cinfo.distortion_model = 'plumb_bob'
+            cinfo.k = [570.34, 0.0, 319.5, 0.0, 570.34, 239.5, 0.0, 0.0, 1.0]
+            cinfo.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            cinfo.p = [570.34, 0.0, 319.5, 0.0, 0.0, 570.34, 239.5, 0.0, 0.0, 0.0, 1.0, 0.0]
             self.info_pub.publish(cinfo)
 
 
@@ -196,7 +263,7 @@ def main(args=None) -> None:
     node = Pi5AstraRgbdStreamer()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         if node.cap is not None:

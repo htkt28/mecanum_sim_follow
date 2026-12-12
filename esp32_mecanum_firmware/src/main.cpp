@@ -1,90 +1,20 @@
 #include <Arduino.h>
+#include <ESP32Encoder.h>
 #include <Wire.h>
 #include <MPU6050_light.h>
-#include <driver/gpio.h>
-#if __has_include(<driver/pulse_cnt.h>)
-  #define USE_NEW_PCNT_API 1
-  #include <driver/pulse_cnt.h>
-#else
-  #define USE_NEW_PCNT_API 0
-  #include <ESP32Encoder.h>
-#endif
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
-
-#if USE_NEW_PCNT_API
-// Trình đọc Encoder Full-Quadrature phần cứng PCNT chuẩn ESP-IDF 5/6 (Arduino-ESP32 3.x/4.x)
-// Giữ nguyên chiều đếm +1/-1 và bộ lọc nhiễu 250 chu kỳ APB (~3.1us) giống hệt ESP32Encoder
-class QuadPcntEncoder {
- public:
-  void attachFullQuad(int pinA, int pinB) {
-    pcnt_unit_config_t unit_cfg = {};
-    unit_cfg.high_limit = 32766;
-    unit_cfg.low_limit = -32766;
-    unit_cfg.flags.accum_count = 1;
-    if (pcnt_new_unit(&unit_cfg, &unit_) != ESP_OK) return;
-
-    pcnt_glitch_filter_config_t flt_cfg = {};
-    flt_cfg.max_glitch_ns = 3125;
-    pcnt_unit_set_glitch_filter(unit_, &flt_cfg);
-
-    pcnt_chan_config_t ch_a_cfg = {};
-    ch_a_cfg.edge_gpio_num = pinA;
-    ch_a_cfg.level_gpio_num = pinB;
-    pcnt_new_channel(unit_, &ch_a_cfg, &chan_a_);
-
-    pcnt_chan_config_t ch_b_cfg = {};
-    ch_b_cfg.edge_gpio_num = pinB;
-    ch_b_cfg.level_gpio_num = pinA;
-    pcnt_new_channel(unit_, &ch_b_cfg, &chan_b_);
-
-    pcnt_channel_set_edge_action(
-      chan_a_, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE);
-    pcnt_channel_set_level_action(
-      chan_a_, PCNT_CHANNEL_LEVEL_ACTION_INVERSE, PCNT_CHANNEL_LEVEL_ACTION_KEEP);
-
-    pcnt_channel_set_edge_action(
-      chan_b_, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE);
-    pcnt_channel_set_level_action(
-      chan_b_, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE);
-
-    gpio_pullup_en((gpio_num_t)pinA);
-    gpio_pullup_en((gpio_num_t)pinB);
-
-    pcnt_unit_add_watch_point(unit_, 32766);
-    pcnt_unit_add_watch_point(unit_, -32766);
-    pcnt_unit_enable(unit_);
-    pcnt_unit_clear_count(unit_);
-    pcnt_unit_start(unit_);
-  }
-
-  void clearCount() {
-    if (unit_) pcnt_unit_clear_count(unit_);
-  }
-
-  int64_t getCount() {
-    if (!unit_) return 0;
-    int val = 0;
-    pcnt_unit_get_count(unit_, &val);
-    return (int64_t)val;
-  }
-
- private:
-  pcnt_unit_handle_t unit_ = nullptr;
-  pcnt_channel_handle_t chan_a_ = nullptr;
-  pcnt_channel_handle_t chan_b_ = nullptr;
-};
-#endif
 
 extern "C" void initVariant() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 }
 
 // ============================================================================
-// FIRMWARE ESP32 ROBOT TỰ HÀNH 4 BÁNH MECANUM + IMU MPU6050 (40 Hz)
+// FIRMWARE ESP32 ROBOT TỰ HÀNH 4 BÁNH MECANUM + IMU MPU6050 (40 Hz - ĐỀ TÀI 2)
 // - Đọc 4 kênh Encoder Full-Quadrature bằng phần cứng PCNT (1320 xung/vòng bánh)
-// - Điều khiển vòng kín 4 bộ PID vận tốc độc lập qua 4 cầu H BTS7960 (PWM 20kHz)
-// - Tích hợp phanh an toàn Watchdog 500ms & xuất dữ liệu Odometry + IMU sang ROS 2
+// - Điều khiển vòng kín 4 bộ PID + Feedforward Stribeck + Anti-Windup (PWM 20kHz)
+// - Bù xung đề-pa Breakaway 25ms đầu tiên & phanh dứt khoát không trôi quán tính
+// - Tự động ngắt an toàn 16 kênh xung PCA9685 (0x40) nếu phần cứng tay máy còn cắm
 // ============================================================================
 
 MPU6050 mpu(Wire);
@@ -92,10 +22,10 @@ MPU6050 mpu(Wire);
 #define NUM_WHEELS 4
 
 enum WheelIndex {
-  IDX_FL = 0, // Bánh 1: Trái Trước
-  IDX_FR = 1, // Bánh 2: Phải Trước
-  IDX_RR = 2, // Bánh 3: Phải Sau
-  IDX_RL = 3  // Bánh 4: Trái Sau
+  IDX_FL = 0, // Bánh 1: Trái Trước (MOTOR_DIR = +1, enc 32/33, pwm 2/15)
+  IDX_FR = 1, // Bánh 2: Phải Trước (MOTOR_DIR = -1, enc 26/25, pwm 13/14)
+  IDX_RL = 2, // Bánh 3: Trái Sau   (MOTOR_DIR = +1, enc 16/17, pwm 22/23)
+  IDX_RR = 3  // Bánh 4: Phải Sau   (MOTOR_DIR = -1, enc 19/18, pwm 4/5)
 };
 
 const int encPinA[NUM_WHEELS] = {32, 26, 16, 19};
@@ -108,15 +38,12 @@ const int MOTOR_DIR[NUM_WHEELS] = {1, -1, 1, -1};
 
 const int I2C_SDA_PIN = 21;
 const int I2C_SCL_PIN = 27;
+const uint8_t PCA9685_I2C_ADDR = 0x40;
 
 const int PWM_FREQ = 20000;
 const int PWM_RESOLUTION = 8;
 
-#if USE_NEW_PCNT_API
-QuadPcntEncoder encoders[NUM_WHEELS];
-#else
 ESP32Encoder encoders[NUM_WHEELS];
-#endif
 
 const float GEAR_RATIO = 30.0f;
 const float PULSES_PER_REV = 11.0f * 4.0f * GEAR_RATIO; // 1320 xung/vòng bánh
@@ -126,22 +53,32 @@ const float WHEEL_CIRCUMFERENCE = WHEEL_DIAMETER * PI;
 const float LX_PLUS_LY = 0.125f + 0.150f;
 const float GRAVITY_MSS = 9.80665f;
 
-float Kp = 220.0f, Ki = 850.0f, Kd = 8.0f;
+// PID + Feedforward Stribeck chống stick-slip: phá ma sát tĩnh ngay khi đề-pa & tắt boost khi bánh đã lăn
+float Kp = 220.0f, Ki = 680.0f, Kd = 4.5f;
+float Kf = 280.0f;                    // Feedforward tuyến tính PWM / (m/s)
+float PWM_STICTION = 28.0f;           // Bù ma sát động ở PWM 20kHz giúp bánh lăn êm ở tốc độ thấp
+float PWM_BREAKAWAY_BOOST = 18.0f;    // Xung phá ma sát tĩnh tự tắt ngay khi |v| >= 0.005 m/s
+const float PID_INT_PWM_MAX = 125.0f; // Khóa trần tích phân chống vọt lố khi đổi tải sàn
 
-// Giới hạn tốc độ bánh & độ dốc gia tốc đề-pa êm chống trượt con lăn Mecanum 45°
+// Giới hạn tốc độ bánh & độ dốc gia tốc đề-pa dứt khoát chống trượt con lăn Mecanum 45°
 const float MAX_WHEEL_VEL   = 0.28f; // m/s
-const float MAX_WHEEL_ACCEL = 0.85f; // m/s^2
-const float MAX_WHEEL_DECEL = 1.25f; // m/s^2
+const float MAX_WHEEL_ACCEL = 1.15f; // m/s^2
+const float MAX_WHEEL_DECEL = 1.60f; // m/s^2
 
-int64_t prev_count[NUM_WHEELS] = {0, 0, 0, 0};
-float velocity[NUM_WHEELS]     = {0.0f, 0.0f, 0.0f, 0.0f};
-float target_vel[NUM_WHEELS]   = {0.0f, 0.0f, 0.0f, 0.0f};
-float ramped_vel[NUM_WHEELS]   = {0.0f, 0.0f, 0.0f, 0.0f};
+int64_t prev_count[NUM_WHEELS]  = {0, 0, 0, 0};
+float velocity[NUM_WHEELS]      = {0.0f, 0.0f, 0.0f, 0.0f};
+float target_vel[NUM_WHEELS]    = {0.0f, 0.0f, 0.0f, 0.0f};
+float ramped_vel[NUM_WHEELS]    = {0.0f, 0.0f, 0.0f, 0.0f};
 
-float integral[NUM_WHEELS]     = {0.0f, 0.0f, 0.0f, 0.0f};
-float prev_error[NUM_WHEELS]   = {0.0f, 0.0f, 0.0f, 0.0f};
+float integral[NUM_WHEELS]      = {0.0f, 0.0f, 0.0f, 0.0f};
+float prev_measured[NUM_WHEELS] = {0.0f, 0.0f, 0.0f, 0.0f};
+float filt_deriv[NUM_WHEELS]    = {0.0f, 0.0f, 0.0f, 0.0f};
+
+bool cardinal_only_mode = false; // Mặc định false cho Đề tài 2 (bám quỹ đạo cong đa hướng 3-DOF DWB)
+uint8_t active_cardinal_axis = 0;
 
 bool mpu_ok = false;
+bool pca_present = false;
 unsigned long prev_pid_time = 0;
 unsigned long last_cmd_time = 0;
 bool ros_cmd_active = false;
@@ -151,6 +88,18 @@ const unsigned long CMD_WATCHDOG_MS = 500;
 
 char serial_buf[128];
 uint8_t serial_idx = 0;
+
+void quietDisablePca9685IfPresent() {
+  Wire.beginTransmission(PCA9685_I2C_ADDR);
+  if (Wire.endTransmission() == 0) {
+    pca_present = true;
+    // Ghi bit 4 (ALL_LED_FULL_OFF = 0x10) vào thanh ghi ALL_LED_OFF_H (0xFD) để ngắt 16 kênh PWM
+    Wire.beginTransmission(PCA9685_I2C_ADDR);
+    Wire.write(0xFD);
+    Wire.write(0x10);
+    Wire.endTransmission();
+  }
+}
 
 void writePWM(int wheel_idx, int r_val, int l_val) {
   #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -170,44 +119,102 @@ void setMotorPWM(int wheel_idx, int speed_pwm) {
 }
 
 int computePID(int i, float setpoint, float measured, float dt_sec) {
-  if (fabsf(setpoint) < 0.001f) {
+  if (fabsf(setpoint) < 0.003f) {
     integral[i] = 0.0f;
-    prev_error[i] = 0.0f;
+    filt_deriv[i] = 0.0f;
+    prev_measured[i] = measured;
     return 0;
   }
   if ((setpoint > 0.0f && integral[i] < 0.0f) || (setpoint < 0.0f && integral[i] > 0.0f)) {
     integral[i] = 0.0f;
   }
   float error = setpoint - measured;
-  integral[i] = constrain(integral[i] + error * dt_sec, -255.0f / Ki, 255.0f / Ki);
-  float derivative = (error - prev_error[i]) / dt_sec;
-  prev_error[i] = error;
-  return constrain((int)roundf((Kp * error) + (Ki * integral[i]) + (Kd * derivative)), -255, 255);
+
+  // 1. Feedforward tuyến tính + bù ma sát Stribeck (tự tắt boost ngay khi bánh bắt đầu lăn)
+  float sp_abs = fabsf(setpoint);
+  float stic_frac = constrain((sp_abs - 0.003f) / 0.010f, 0.0f, 1.0f);
+  float static_boost = (fabsf(measured) < 0.005f) ? PWM_BREAKAWAY_BOOST : 0.0f;
+  float ff_pwm = Kf * setpoint
+               + ((setpoint > 0.0f) ? 1.0f : -1.0f) * ((PWM_STICTION + static_boost) * stic_frac);
+
+  // 2. Derivative-on-Measurement có lọc thông thấp (triệt Derivative Kick & nhiễu 1 xung encoder)
+  float safe_dt = (dt_sec > 0.005f) ? dt_sec : 0.005f;
+  float raw_deriv = -(measured - prev_measured[i]) / safe_dt;
+  prev_measured[i] = measured;
+  filt_deriv[i] = 0.45f * raw_deriv + 0.55f * filt_deriv[i];
+
+  // 3. Tích phân chống bão hòa có điều kiện (Conditional Anti-Windup)
+  float p_term = Kp * error;
+  float d_term = Kd * filt_deriv[i];
+  float i_lim = (Ki > 1e-3f) ? (PID_INT_PWM_MAX / Ki) : 0.0f;
+  float pre_out = ff_pwm + p_term + (Ki * integral[i]) + d_term;
+  bool sat_hi = (pre_out >= 255.0f && error > 0.0f);
+  bool sat_lo = (pre_out <= -255.0f && error < 0.0f);
+  if (!sat_hi && !sat_lo) {
+    integral[i] = constrain(integral[i] + error * dt_sec, -i_lim, i_lim);
+  }
+
+  float out = ff_pwm + p_term + (Ki * integral[i]) + d_term;
+  return constrain((int)roundf(out), -255, 255);
 }
 
 void stopRobot() {
+  active_cardinal_axis = 0;
   for (int i = 0; i < NUM_WHEELS; i++) {
     target_vel[i] = 0.0f;
     ramped_vel[i] = 0.0f;
     integral[i] = 0.0f;
-    prev_error[i] = 0.0f;
+    prev_measured[i] = 0.0f;
+    filt_deriv[i] = 0.0f;
     setMotorPWM(i, 0);
   }
 }
 
 void applyBodyTwist(float vx, float vy, float wz) {
   if (fabsf(vx) < 0.001f && fabsf(vy) < 0.001f && fabsf(wz) < 0.001f) {
+    active_cardinal_axis = 0;
     for (int i = 0; i < NUM_WHEELS; i++) {
       target_vel[i] = 0.0f;
     }
     return;
   }
+
+  if (cardinal_only_mode) {
+    float ex = fabsf(vx);
+    float ey = fabsf(vy);
+    float ez = LX_PLUS_LY * fabsf(wz);
+    float sx = ex * ((active_cardinal_axis == 1) ? 1.16f : 1.0f);
+    float sy = ey * ((active_cardinal_axis == 2) ? 1.16f : 1.0f);
+    float sz = ez * ((active_cardinal_axis == 3) ? 1.22f : ((fabsf(wz) >= 0.058f) ? 1.35f : 1.0f));
+    uint8_t new_axis = 1;
+    if (sz >= sx && sz >= sy && fabsf(wz) >= 0.001f) {
+      new_axis = 3;
+      vx = 0.0f;
+      vy = 0.0f;
+    } else if (sy >= sx && fabsf(vy) >= 0.001f) {
+      new_axis = 2;
+      vx = 0.0f;
+      wz = 0.0f;
+    } else {
+      new_axis = 1;
+      vy = 0.0f;
+      wz = 0.0f;
+    }
+    if (active_cardinal_axis != 0 && active_cardinal_axis != new_axis) {
+      for (int i = 0; i < NUM_WHEELS; i++) {
+        ramped_vel[i] = 0.0f;
+        integral[i] = 0.0f;
+      }
+    }
+    active_cardinal_axis = new_axis;
+  }
+
   float rot = LX_PLUS_LY * wz;
   float raw_w[NUM_WHEELS];
   raw_w[IDX_FL] = vx - vy - rot;
   raw_w[IDX_FR] = vx + vy + rot;
-  raw_w[IDX_RR] = vx - vy + rot;
   raw_w[IDX_RL] = vx + vy - rot;
+  raw_w[IDX_RR] = vx - vy + rot;
 
   float peak = 0.0f;
   for (int i = 0; i < NUM_WHEELS; i++) {
@@ -220,6 +227,10 @@ void applyBodyTwist(float vx, float vy, float wz) {
   }
 }
 
+bool isSingleCharCmd(const char *line, char c) {
+  return (line[0] == c) && (line[1] == '\0' || line[1] == '\r' || line[1] == '\n');
+}
+
 void processSerialLine(char *line) {
   if (line[0] == 'V' && line[1] == ',') {
     float vx = 0.0f, vy = 0.0f, wz = 0.0f;
@@ -229,7 +240,38 @@ void processSerialLine(char *line) {
       last_cmd_time = millis();
       ros_cmd_active = true;
     }
-  } else if (line[0] == 'R') {
+  } else if (line[0] == 'C' && line[1] == ',') {
+    int cm = 0;
+    if (sscanf(line + 2, "%d", &cm) == 1) {
+      cardinal_only_mode = (cm != 0);
+      Serial.printf("#INFO,CARDINAL_MODE,%d\n", cardinal_only_mode ? 1 : 0);
+    }
+  } else if (line[0] == 'P' && line[1] == ',') {
+    float nkp = Kp, nki = Ki, nkd = Kd, nkf = Kf, nst = PWM_STICTION, nbo = PWM_BREAKAWAY_BOOST;
+    int cnt = sscanf(line + 2, "%f,%f,%f,%f,%f,%f", &nkp, &nki, &nkd, &nkf, &nst, &nbo);
+    if (cnt >= 3 && isfinite(nkp) && isfinite(nki) && isfinite(nkd) &&
+        isfinite(nkf) && isfinite(nst) && isfinite(nbo)) {
+      Kp = constrain(nkp, 0.0f, 900.0f);
+      Ki = constrain(nki, 0.0f, 2000.0f);
+      Kd = constrain(nkd, 0.0f, 80.0f);
+      if (cnt >= 4) Kf = constrain(nkf, 0.0f, 700.0f);
+      if (cnt >= 5) PWM_STICTION = constrain(nst, 0.0f, 110.0f);
+      if (cnt >= 6) PWM_BREAKAWAY_BOOST = constrain(nbo, 0.0f, 80.0f);
+      for (int i = 0; i < NUM_WHEELS; i++) integral[i] = 0.0f;
+      Serial.printf("#INFO,PID_SET,Kp=%.1f,Ki=%.1f,Kd=%.2f,Kf=%.1f,Stic=%.1f,Boost=%.1f\n",
+                    Kp, Ki, Kd, Kf, PWM_STICTION, PWM_BREAKAWAY_BOOST);
+    }
+  } else if (isSingleCharCmd(line, 'P')) {
+    Serial.printf("#INFO,PID_CUR,Kp=%.1f,Ki=%.1f,Kd=%.2f,Kf=%.1f,Stic=%.1f,Boost=%.1f\n",
+                  Kp, Ki, Kd, Kf, PWM_STICTION, PWM_BREAKAWAY_BOOST);
+  } else if (isSingleCharCmd(line, 'D') || isSingleCharCmd(line, 'X') ||
+             isSingleCharCmd(line, 'S')) {
+    quietDisablePca9685IfPresent();
+    Serial.println("#INFO,ARM_POWER_OFF");
+  } else if (isSingleCharCmd(line, '?')) {
+    Serial.printf("#INFO,ARM_STATUS,PWR=OFF,PCA=%d,RELAX=1,STAGE=0,FOLLOWER_FW=1\n",
+                  pca_present ? 1 : 0);
+  } else if (isSingleCharCmd(line, 'R')) {
     stopRobot();
     for (int i = 0; i < NUM_WHEELS; i++) {
       encoders[i].clearCount();
@@ -261,12 +303,12 @@ void setup() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
   btStop();
 
-  // Khóa ngay lập tức toàn bộ chân PWM cầu H về 0 trước khi khởi tạo Serial/I2C
-  // để ngăn xung nhiễu trên các chân strapping (GPIO 2, 5, 15) lúc mới cấp nguồn
-#if !USE_NEW_PCNT_API
+  Serial.begin(115200);
+
   ESP32Encoder::useInternalWeakPullResistors = puType::up;
-#endif
   for (int i = 0; i < NUM_WHEELS; i++) {
+    encoders[i].attachFullQuad(encPinA[i], encPinB[i]);
+    encoders[i].clearCount();
     #if ESP_ARDUINO_VERSION_MAJOR >= 3
       ledcAttach(rpwmPin[i], PWM_FREQ, PWM_RESOLUTION);
       ledcAttach(lpwmPin[i], PWM_FREQ, PWM_RESOLUTION);
@@ -276,17 +318,16 @@ void setup() {
       ledcSetup(i * 2 + 1, PWM_FREQ, PWM_RESOLUTION);
       ledcAttachPin(lpwmPin[i], i * 2 + 1);
     #endif
-    encoders[i].attachFullQuad(encPinA[i], encPinB[i]);
-    encoders[i].clearCount();
   }
   stopRobot();
-
-  Serial.begin(115200);
   delay(1200);
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   Wire.setClock(400000);
   Wire.setTimeOut(20);
+
+  // Bảo vệ servo: nếu xe vẫn cắm mạch PCA9685 (0x40), ngắt toàn bộ 16 kênh PWM ngay khi khởi động
+  quietDisablePca9685IfPresent();
 
   if (mpu.begin() == 0) {
     mpu.calcOffsets(true, true);
@@ -325,18 +366,6 @@ void loop() {
     prev_pid_time = now;
 
     float wheel_pos_rad[NUM_WHEELS];
-    float dv_req[NUM_WHEELS];
-    float max_ratio = 1.0f;
-
-    // Ramp đồng bộ theo tỷ lệ cả 4 bánh để giữ nguyên hướng tịnh tiến/trượt ngang Mecanum
-    for (int i = 0; i < NUM_WHEELS; i++) {
-      dv_req[i] = target_vel[i] - ramped_vel[i];
-      bool is_acc = (fabsf(target_vel[i]) > fabsf(ramped_vel[i])) &&
-                    (target_vel[i] * ramped_vel[i] >= -1e-5f);
-      float max_dv = fmaxf(1e-5f, (is_acc ? MAX_WHEEL_ACCEL : MAX_WHEEL_DECEL) * dt_sec);
-      float ratio = fabsf(dv_req[i]) / max_dv;
-      if (ratio > max_ratio) max_ratio = ratio;
-    }
 
     for (int i = 0; i < NUM_WHEELS; i++) {
       int64_t current_count = encoders[i].getCount();
@@ -344,11 +373,26 @@ void loop() {
       prev_count[i] = current_count;
 
       float raw_vel = (((float)delta_count / PULSES_PER_REV) * WHEEL_CIRCUMFERENCE) / dt_sec;
-      velocity[i] = 0.7f * raw_vel + 0.3f * velocity[i];
+      velocity[i] = 0.55f * raw_vel + 0.45f * velocity[i];
 
-      ramped_vel[i] += dv_req[i] / max_ratio;
-      if (fabsf(target_vel[i]) < 0.001f && fabsf(ramped_vel[i]) < 0.004f) {
+      if (fabsf(target_vel[i]) < 0.001f && fabsf(ramped_vel[i]) <= 0.105f) {
+        // Phanh dừng dứt điểm ở dải tốc độ thấp (chống trôi quán tính qua mốc standoff)
         ramped_vel[i] = 0.0f;
+      } else if (fabsf(target_vel[i]) >= 0.015f &&
+                 fabsf(ramped_vel[i]) < 0.060f &&
+                 (target_vel[i] * ramped_vel[i] >= -1e-5f)) {
+        // Vượt qua dải chết ma sát ngay chu kỳ 25ms đầu tiên khi đề-pa từ trạng thái nghỉ
+        float kick_v = min(fabsf(target_vel[i]), 0.065f);
+        ramped_vel[i] = (target_vel[i] > 0.0f) ? max(ramped_vel[i], kick_v)
+                                               : min(ramped_vel[i], -kick_v);
+      } else {
+        bool is_acc = (fabsf(target_vel[i]) > fabsf(ramped_vel[i])) &&
+                      (target_vel[i] * ramped_vel[i] >= -1e-5f);
+        float max_dv = (is_acc ? MAX_WHEEL_ACCEL : MAX_WHEEL_DECEL) * dt_sec;
+        ramped_vel[i] += constrain(target_vel[i] - ramped_vel[i], -max_dv, max_dv);
+        if (fabsf(target_vel[i]) < 0.001f && fabsf(ramped_vel[i]) < 0.006f) {
+          ramped_vel[i] = 0.0f;
+        }
       }
 
       int pwm = computePID(i, ramped_vel[i], velocity[i], dt_sec);
@@ -359,8 +403,8 @@ void loop() {
 
     float v_fl = velocity[IDX_FL];
     float v_fr = velocity[IDX_FR];
-    float v_rr = velocity[IDX_RR];
     float v_rl = velocity[IDX_RL];
+    float v_rr = velocity[IDX_RR];
 
     float vx_meas = 0.25f * (v_fl + v_fr + v_rl + v_rr);
     float vy_meas = 0.25f * (-v_fl + v_fr + v_rl - v_rr);

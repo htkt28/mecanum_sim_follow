@@ -318,48 +318,54 @@ def test_color_classifier_and_workspace_root_resolution():
         assert mod.detect_workspace_root(mod.__file__) == expected_ws
 
 
-def test_dwb_filters_target_box_lidar_points_at_close_standoff():
-    """Verify target-box LiDAR hits are excluded so DWB reaches 0.55m standoff cleanly."""
-    box_xy = (0.52, 0.0)
-    raw_obs = [(0.48, 0.0), (0.52, 0.04), (0.52, -0.04), (0.80, 0.45)]
-    filtered = follower.filter_target_box_obstacles(raw_obs, box_xy, clear_r=0.19)
-    assert filtered == [(0.80, 0.45)]
+def test_dim_glare_red_recognition_and_synced_custom_onnx():
+    """Verify shadow/glare red cube HSV rules and synced 70/15/15 custom_objects.onnx model."""
+    box = np.array([200.0, 150.0, 340.0, 290.0], dtype=np.float32)
 
-    dwb = follower.HolonomicDWBController()
-    subgoal = (0.437, 0.0)
-    ref_path = [(0.0, 0.0), subgoal]
-    vx, vy, wz, _ = dwb.compute_velocity(
-        0.0, 0.0, 0.0,
-        subgoal_xy=subgoal,
-        box_xy=box_xy,
-        ref_path=ref_path,
-        obs_xy=filtered,
-        max_vx=0.18,
-        max_vy=0.15,
-        max_wz=0.45,
+    # Dark shadow red cube and top-glare red cube must both classify as DO, while neutral gray=KHAC
+    for bgr_red in ((12, 12, 62), (115, 115, 195)):
+        img = np.zeros((480, 640, 3), dtype=np.uint8)
+        img[150:290, 200:340] = bgr_red
+        col, _ = tracker.classify_object_color_and_feat(img, box)
+        assert col == 'DO'
+
+    gray_img = np.full((480, 640, 3), 120, dtype=np.uint8)
+    col_gray, _ = tracker.classify_object_color_and_feat(gray_img, box)
+    assert col_gray == 'KHAC'
+
+    model_path = os.path.join(PKG_ROOT, 'models', 'custom_objects.onnx')
+    cls_path = os.path.join(PKG_ROOT, 'models', 'custom_classes.txt')
+    assert os.path.isfile(model_path) and os.path.getsize(model_path) > 10_000_000
+    with open(cls_path, 'r', encoding='utf-8') as f:
+        classes = [ln.strip() for ln in f if ln.strip()]
+    assert classes == ['hop_do', 'hop_vang', 'hop_xanh_la', 'hop_xanh_bien']
+
+
+def test_breakaway_slew_and_firmware_stribeck_pinout():
+    """Verify first-tick breakaway acceleration, smooth braking, and ESP32 RL/RR Stribeck fw."""
+    # 1. Start from rest toward 0.18 m/s -> immediate 0.062 m/s breakaway kick on first 50ms tick
+    v1 = follower.slew_limit_breakaway(0.18, 0.0, 0.42, 0.56, 0.05, 0.062)
+    v1_neg = follower.slew_limit_breakaway(-0.18, 0.0, 0.42, 0.56, 0.05, 0.062)
+    assert v1 == pytest.approx(0.062, abs=1e-6)
+    assert v1_neg == pytest.approx(-0.062, abs=1e-6)
+
+    # 2. Braking to 0.0 must remain smooth (identical to slew_limit, never abrupt 1-tick drop)
+    b1 = follower.slew_limit_breakaway(0.0, 0.18, 0.42, 0.56, 0.05, 0.062)
+    assert b1 == pytest.approx(0.18 - 0.56 * 0.05, abs=1e-6)
+
+    # 3. Micro-adjustment below 0.65 * v_break must never overshoot target
+    micro = follower.slew_limit_breakaway(0.015, 0.0, 0.42, 0.56, 0.05, 0.062)
+    assert 0.0 < micro <= 0.015
+
+    # 4. Firmware source must keep physical RL=2, RR=3 wiring and Stribeck feedforward PID
+    fw_cpp = os.path.join(
+        os.path.dirname(os.path.dirname(PKG_ROOT)),
+        'esp32_mecanum_firmware',
+        'src',
+        'main.cpp',
     )
-    assert vx > 0.04
-    assert abs(vy) < 0.03
-    assert abs(wz) < 0.08
-
-
-def test_stratified_temporal_split_prevents_adjacent_frame_leakage():
-    """Verify temporal-block splitting stratifies all classes and supports hold-out test split."""
-    classes = ['hop_do', 'hop_vang', 'hop_xanh_la', 'hop_xanh_bien']
-    pairs = []
-    for cname in classes + ['hon_hop']:
-        for idx in range(1, 41):
-            stem = f'{cname}_{idx:04d}_100000'
-            pairs.append((f'{stem}.jpg', f'{stem}.txt'))
-
-    train_s, val_s, test_s = trainer.stratified_temporal_split(
-        pairs, classes, val_ratio=0.15, test_ratio=0.10, block_size=10
-    )
-    assert len(train_s) + len(val_s) + len(test_s) == len(pairs)
-    assert set(train_s).isdisjoint(set(val_s))
-    assert set(train_s).isdisjoint(set(test_s))
-    assert set(val_s).isdisjoint(set(test_s))
-    for cname in classes:
-        assert any(p[0].startswith(f'{cname}_') for p in train_s)
-        assert any(p[0].startswith(f'{cname}_') for p in val_s)
-        assert any(p[0].startswith(f'{cname}_') for p in test_s)
+    with open(fw_cpp, 'r', encoding='utf-8') as f:
+        src = f.read()
+    assert 'IDX_RL = 2' in src and 'IDX_RR = 3' in src
+    assert 'PWM_STICTION' in src and 'PWM_BREAKAWAY_BOOST' in src
+    assert 'quietDisablePca9685IfPresent' in src

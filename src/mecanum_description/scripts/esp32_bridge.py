@@ -116,16 +116,18 @@ class Esp32MecanumBridge(Node):
         self.declare_parameter('cmd_timeout_sec', 0.45)
         self.declare_parameter('max_vx', 0.22)
         self.declare_parameter('max_vy', 0.18)
-        self.declare_parameter('max_wz', 0.55)
+        self.declare_parameter('max_wz', 0.62)
         self.declare_parameter('max_wheel_speed', 0.28)
-        self.declare_parameter('max_accel_xy', 0.40)
-        self.declare_parameter('max_decel_xy', 0.56)
-        self.declare_parameter('max_accel_y_ratio', 0.85)
-        self.declare_parameter('max_accel_wz', 1.00)
-        self.declare_parameter('max_decel_wz', 1.40)
+        self.declare_parameter('max_accel_xy', 0.48)
+        self.declare_parameter('max_decel_xy', 0.68)
+        self.declare_parameter('max_accel_y_ratio', 0.88)
+        self.declare_parameter('max_accel_wz', 1.65)
+        self.declare_parameter('max_decel_wz', 2.10)
         self.declare_parameter('wheel_radius', 0.0485)
         self.declare_parameter('lx_plus_ly', 0.275)
         self.declare_parameter('zupt_max_gyro_rad_s', 0.08)
+        self.declare_parameter('enable_breakaway_pass', True)
+        self.declare_parameter('cardinal_only', False)
 
         self.port_name = self.get_parameter('serial_port').get_parameter_value().string_value
         self.baudrate = self.get_parameter('baudrate').get_parameter_value().integer_value
@@ -261,15 +263,39 @@ class Esp32MecanumBridge(Node):
 
         pvx, pvy, pwz = self.sent_cmd
         tvx, tvy, twz = target
+        if bool(self.get_parameter('cardinal_only').value):
+            ex, ey, ez = abs(tvx), abs(tvy), 0.275 * abs(twz)
+            if ez >= ex and ez >= ey and abs(twz) >= 1e-4:
+                tvx, tvy = 0.0, 0.0
+            elif ey >= ex and abs(tvy) >= 1e-4:
+                tvx, twz = 0.0, 0.0
+            else:
+                tvy, twz = 0.0, 0.0
+
         nvx = slew_limit(tvx, pvx, acc_x, dec_xy, dt)
         nvy = slew_limit(tvy, pvy, acc_y, dec_xy, dt)
         nwz = slew_limit(twz, pwz, acc_wz, dec_wz, dt)
+        lxy = float(self.get_parameter('lx_plus_ly').value)
+        p_peak = abs(pvx) + abs(pvy) + lxy * abs(pwz)
+        t_peak = abs(tvx) + abs(tvy) + lxy * abs(twz)
+        if bool(self.get_parameter('enable_breakaway_pass').value) and p_peak < 0.055:
+            if abs(tvx) >= 0.045 and abs(nvx) < 0.062 and (tvx * pvx) >= -1e-6:
+                nvx = math.copysign(min(abs(tvx), 0.062), tvx)
+            if abs(tvy) >= 0.048 and abs(nvy) < 0.068 and (tvy * pvy) >= -1e-6:
+                nvy = math.copysign(min(abs(tvy), 0.068), tvy)
+            if abs(twz) >= 0.12 and abs(nwz) < 0.16 and (twz * pwz) >= -1e-6:
+                nwz = math.copysign(min(abs(twz), 0.16), twz)
         if abs(tvx) < 1e-4 and abs(nvx) < 0.006:
             nvx = 0.0
         if abs(tvy) < 1e-4 and abs(nvy) < 0.006:
             nvy = 0.0
         if abs(twz) < 1e-4 and abs(nwz) < 0.008:
             nwz = 0.0
+        env_cap = min(float(self.get_parameter('max_wheel_speed').value), max(p_peak, t_peak))
+        n_peak = abs(nvx) + abs(nvy) + lxy * abs(nwz)
+        if n_peak > env_cap and n_peak > 1e-6:
+            sc = env_cap / n_peak
+            nvx, nvy, nwz = nvx * sc, nvy * sc, nwz * sc
         self.sent_cmd = (nvx, nvy, nwz)
         return self.sent_cmd
 
@@ -518,9 +544,10 @@ def main(args=None) -> None:
     node = Esp32MecanumBridge()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
-        node.write_line('V,0.000,0.000,0.000\n')
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
     finally:
+        node.write_line('V,0.000,0.000,0.000\n')
         node._close_fd()
         node.destroy_node()
         if rclpy.ok():

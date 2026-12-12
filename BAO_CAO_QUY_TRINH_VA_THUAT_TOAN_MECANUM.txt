@@ -267,14 +267,17 @@ Xử lý chuỗi tia quét LDobot LD14 qua 4 tầng nối tiếp:
     nav2_params_dwb.yaml, đi kèm VelocitySmoother và CollisionMonitor 2 vòng.
 
 --------------------------------------------------------------------------------
-6. THỊ GIÁC AI YOLO11n + CHÊNH TRỘI RGB/HSV & BÙ VÙNG MÙ PINHOLE RGB-D
+6. THỊ GIÁC AI YOLO11n (70/15/15), LỌC 3D CHỐNG BÁO GIẢ & CỔNG AN TOÀN START/STOP
 --------------------------------------------------------------------------------
-Được cài đặt trong astra_yolo_object_tracker.py:
-  1. Suy luận hai ngưỡng kết hợp kiểm chứng sắc độ:
-     - Mạng YOLO11n (custom_objects.onnx, đầu vào 1x3x480x640) lọc NMS với ngưỡng
-       thấp low_conf = 0.18; các khung có độ tin cậy trong [0.18, 0.40) được kiểm
-       chứng chéo bằng phân bố màu lõi 55% (RGB channel dominance + HSV) và bổ trợ
-       bởi nhánh bắt khối hộp HSV Fallback khi ánh sáng yếu hoặc ngược sáng.
+Được cài đặt trong astra_yolo_object_tracker.py & custom_object_follower.launch.py:
+  1. Mô hình YOLO11n (70% Train / 15% Val / 15% Test, mAP@0.5 = 96.73%) & 4 lớp lọc:
+     - Giới hạn luồng ONNX (onnx_threads = 2) và hàng đợi ảnh mới nhất KEEP_LAST (depth=1),
+       kết hợp nâng sáng phần cứng UVC (Gamma = 155) cho camera Astra Pro đặt ngửa thuận
+       chiều (flip_camera_180 = false, pitch = 0.0°).
+     - Tắt tự sinh khung HSV thô (enable_hsv_fallback = false, conf_thresh = 0.56), bắt
+       buộc kiểm chứng chéo sắc độ lõi 55% (RGB dominance + HSV), lọc tỷ lệ khối hộp 2D
+       (0.45 <= w/h <= 2.25) và lọc kích thước vật lý 3D thực (max_box_size_m = 0.24 m)
+       từ kênh Depth 16-bit để loại bỏ ghế, áo, balo, mảng tường cùng màu.
   2. Phép chiếu Pinhole 3D & Tự hiệu chuẩn bù vùng mù Depth (< 0.6 m):
      - Khi có Depth hợp lệ Z_depth (trung vị ROI 22%-42%), hệ thống cập nhật EMA
        đường chéo thực của hộp: D_cal <- 0.8 * D_cal + 0.2 * (d_px * Z_depth / fx).
@@ -282,14 +285,12 @@ Xử lý chuỗi tia quét LDobot LD14 qua 4 tầng nối tiếp:
        suy liền mạch không giật cục: Z_mono = D_cal * fx / d_px.
      - Tọa độ 3D trong khung quang học:
          X_opt = (c_u - c_x) * Z / f_x,   Y_opt = (c_v - c_y) * Z / f_y
-  3. Bù chuyển động thân xe trong hệ Odom cho Auto-Motion Lock:
-     - Chuyển tọa độ hộp từ khung quang học sang hệ quy chiếu thế giới odom:
-         x_b = Z_opt * cos(pitch) - Y_opt * sin(pitch) + dx_cam
-         y_b = -X_opt + dy_cam
-         x_w = x_odom + x_b * cos(yaw) - y_b * sin(yaw)
-         y_w = y_odom + x_b * sin(yaw) + y_b * cos(yaw)
-     - Vận tốc thực của hộp được tính từ đạo hàm của (x_w, y_w) thay vì khung camera,
-       triệt tiêu hoàn toàn hiện tượng khóa nhầm hộp tĩnh khi chính robot đang chạy.
+  3. Cổng khóa an toàn 2 bước trên HUD (LOCK + START / STOP):
+     - Mở ngay cửa sổ HUD sau 0.1 s (_gui_waiting_pump 15 Hz) và mặc định giữ xe đứng im
+       hoàn toàn (follow_started = false, auto_lock_box = false).
+     - Chỉ khi người dùng Click chuột khóa hộp (locked_active = true) VÀ bấm nút [START]
+       trên HUD (hoặc phím Space/S) thì tọa độ mục tiêu mới được phát sang /target_object_pose;
+       khi bấm [STOP] hoặc [BO KHOA], node phát ngay cờ dừng z = -1.0 phanh xe về 0 m/s.
 
 --------------------------------------------------------------------------------
 7. QUY HOẠCH CỤC BỘ ROLLING-GRID INFLATED A* & 3-DOF HOLONOMIC DWB (BOX-SDF)
@@ -350,10 +351,11 @@ IV. BẢNG ÁNH XẠ THUẬT TOÁN VÀ FILE MÃ NGUỒN TRONG WORKSPACE
      -> src/mecanum_description/scripts/astra_yolo_object_tracker.py
   9. Quy hoạch Inflated A* + 3-DOF Holonomic DWB + Bộ nhớ Odom 18s:
      -> src/mecanum_description/scripts/astra_object_follower.py
- 10. Truyền luồng RGB-D nén qua Wi-Fi & Tự động cấu hình FastDDS Unicast 26 cổng:
+ 10. Truyền luồng RGB-D nén qua Wi-Fi, FastDDS Unicast 26 cổng & Kịch bản nạp 1 lệnh:
      -> src/mecanum_description/scripts/pi5_astra_rgbd_streamer.py
      -> src/mecanum_description/launch/_fastdds_unicast.py
- 11. Bộ 33 bài kiểm thử tự động (Unit + Closed-Loop ROS 2 Integration + PTY):
+     -> deploy_pi5_follower.sh
+ 11. Bộ 38 bài kiểm thử tự động (Unit + Closed-Loop ROS 2 Integration + PTY + HUD Gate):
      -> src/mecanum_description/test/test_mecanum_algorithms.py
      -> src/mecanum_description/test/test_ros2_integration_scenarios.py
 
@@ -362,15 +364,19 @@ IV. BẢNG ÁNH XẠ THUẬT TOÁN VÀ FILE MÃ NGUỒN TRONG WORKSPACE
 V. TRIỂN KHAI PHẦN CỨNG THỰC TẾ (SIM-TO-REAL DEPLOYMENT)
 ================================================================================
 
-  1. VÒNG KÍN PID 4 BÁNH & RAMP ĐỒNG BỘ TỶ LỆ TRÊN ESP32 (40 Hz):
+  1. VÒNG KÍN PID + FEEDFORWARD BÙ MA SÁT STRIBECK & BREAKAWAY TRÊN ESP32 (40 Hz):
      - Đếm xung phần cứng PCNT chế độ Full-Quadrature cho động cơ JGB37-520
-       (tỷ số truyền 1:30, 11 PPR -> 1320 xung/vòng bánh).
-     - Khóa cứng toàn bộ kênh PWM về 0 ngay đầu hàm setup() để triệt tiêu xung nhiễu
-       trên các chân strapping lúc cấp nguồn, kiểm tra isfinite() cho gói lệnh UART.
-     - Ramp gia tốc đồng bộ theo tỷ lệ trên cả 4 bánh (MAX_WHEEL_ACCEL = 0.85 m/s^2,
-       MAX_WHEEL_DECEL = 1.25 m/s^2) bảo toàn tuyệt đối hướng chuyển động đa hướng.
-     - 4 bộ PID độc lập (Kp = 220, Ki = 850, Kd = 8) có chống bão hòa tích phân,
-       băm xung 20 kHz qua 4 mạch cầu H BTS7960 và Watchdog phần cứng 500 ms.
+       (tỷ số truyền 1:30, 11 PPR -> 1320 xung/vòng bánh; chuẩn hóa đúng thứ tự
+       chân bánh sau thực tế IDX_RL = 2, IDX_RR = 3).
+     - Tự động kiểm tra địa chỉ I2C 0x40 (PCA9685) ngay trong setup() và ghi cờ
+       ALL_LED_OFF_H (0xFD = 0x10) ngắt sạch 16 kênh xung bảo vệ servo nếu tay máy
+       vẫn còn cắm trên khung xe.
+     - Vượt ma sát tĩnh ngay chu kỳ 25 ms đầu tiên từ trạng thái nghỉ (kick_v = 0.065 m/s,
+       đồng bộ với slew_limit_breakaway trên ROS 2), ramp gia tốc mượt (1.15 / 1.60 m/s^2)
+       và phanh dứt điểm về 0 ở dải tốc độ thấp chống trôi quán tính.
+     - 4 bộ điều khiển PID + Feedforward Stribeck + Derivative-on-Measurement có lọc
+       thông thấp + Conditional Anti-Windup (Kp = 220, Ki = 680, Kd = 4.5, Kf = 280,
+       PWM_STICTION = 28, PWM_BREAKAWAY_BOOST = 18), PWM 20 kHz & Watchdog 500 ms.
 
   2. PHÂN TÁN TÍNH TOÁN RASPBERRY PI 5 <-> TRẠM LAPTOP / MÁY ẢO QUA WI-FI:
      - Raspberry Pi 5 đảm nhận đọc phần cứng thời gian thực (real_robot.launch.py:
